@@ -2,6 +2,7 @@
 // "==== SCENE START" and "==== SCENE END") against a tiny fake of the
 // Arduino_GFX drawing API, and renders frames to PPM images.
 //
+// The scene can see PREVIEW defined, to add demo-only code (#ifdef PREVIEW).
 // It expects the scene to define:  void drawScene(float value, bool showText);
 // Each command-line argument is one frame's `value`. Every second frame has
 // the text hidden, to show the blink.
@@ -32,7 +33,29 @@ struct FakeGFX {
     if (x >= 0 && y >= 0 && x < SCREEN_W && y < SCREEN_H) fb[y * SCREEN_W + x] = c;
   }
   void fillScreen(uint16_t c) { for (auto &p : fb) p = c; }
+  void drawPixel(int x, int y, uint16_t c) { px(x, y, c); }
   void drawFastHLine(int x, int y, int w, uint16_t c) { for (int i = 0; i < w; i++) px(x + i, y, c); }
+  void drawFastVLine(int x, int y, int h, uint16_t c) { for (int j = 0; j < h; j++) px(x, y + j, c); }
+  void drawLine(int x0, int y0, int x1, int y1, uint16_t c) {  // Bresenham
+    int dx = abs(x1 - x0), dy = -abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, err = dx + dy;
+    for (;;) {
+      px(x0, y0, c);
+      if (x0 == x1 && y0 == y1) break;
+      int e2 = 2 * err;
+      if (e2 >= dy) { err += dy; x0 += sx; }
+      if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+  }
+  void drawRect(int x, int y, int w, int h, uint16_t c) {
+    drawFastHLine(x, y, w, c); drawFastHLine(x, y + h - 1, w, c);
+    drawFastVLine(x, y, h, c); drawFastVLine(x + w - 1, y, h, c);
+  }
+  void drawCircle(int x0, int y0, int r, uint16_t c) {
+    for (int j = -r; j <= r; j++) for (int i = -r; i <= r; i++) {
+      int d = i * i + j * j;
+      if (d <= r * r + r && d > (r - 1) * (r - 1) + (r - 1)) px(x0 + i, y0 + j, c);
+    }
+  }
   void fillRect(int x, int y, int w, int h, uint16_t c) {
     for (int j = y; j < y + h; j++) for (int i = x; i < x + w; i++) px(i, j, c);
   }
@@ -50,6 +73,15 @@ struct FakeGFX {
       int dx = i < x + r ? x + r - i : (i > x + w - 1 - r ? i - (x + w - 1 - r) : 0);
       int dy = j < y + r ? y + r - j : (j > y + h - 1 - r ? j - (y + h - 1 - r) : 0);
       if (dx * dx + dy * dy <= r * r) px(i, j, c);
+    }
+  }
+  void drawRoundRect(int x, int y, int w, int h, int r, uint16_t c) {
+    for (int j = y; j < y + h; j++) for (int i = x; i < x + w; i++) {
+      int dx = i < x + r ? x + r - i : (i > x + w - 1 - r ? i - (x + w - 1 - r) : 0);
+      int dy = j < y + r ? y + r - j : (j > y + h - 1 - r ? j - (y + h - 1 - r) : 0);
+      bool edge = i == x || i == x + w - 1 || j == y || j == y + h - 1;
+      int d = dx * dx + dy * dy;
+      if ((dx || dy) ? (d <= r * r && d > (r - 1) * (r - 1)) : edge) px(i, j, c);
     }
   }
   void fillTriangle(int x0, int y0, int x1, int y1, int x2, int y2, uint16_t c) {
@@ -95,6 +127,7 @@ struct FakeGFX {
 FakeGFX fake;
 FakeGFX *gfx = &fake;
 
+#define PREVIEW  // lets a sketch add preview-only demo code with #ifdef PREVIEW
 #include "scene.inc"  // extracted from the sketch by preview.sh
 
 static void savePPM(const char *fn) {
