@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Render a sketch's drawing code to a PNG on your computer, without the board.
+#
+# Usage:  tools/preview/preview.sh <sketch.ino> <value> [<value> ...]
+# Example: tools/preview/preview.sh hi_keets/hi_keets.ino 0 0.6 1.0
+#
+# Each <value> is passed to the sketch's drawScene(value, showText) as one
+# frame; the frames are laid out side by side in preview.png.
+# Needs: g++, curl, python3 with Pillow (pip install pillow).
+set -euo pipefail
+
+if [ $# -lt 2 ]; then
+  sed -n '2,10p' "$0"
+  exit 1
+fi
+
+SKETCH="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+shift
+HERE="$(cd "$(dirname "$0")" && pwd)"
+BUILD="$HERE/build"
+mkdir -p "$BUILD"
+
+# The Arduino_GFX library's built-in font, so text renders exactly as on the board
+if [ ! -f "$BUILD/glcdfont.h" ]; then
+  curl -sSfL -o "$BUILD/glcdfont.h" \
+    https://raw.githubusercontent.com/moononournation/Arduino_GFX/master/src/font/glcdfont.h
+fi
+
+# Pull out just the drawing code from the sketch
+sed -n '/==== SCENE START/,/==== SCENE END/p' "$SKETCH" > "$BUILD/scene.inc"
+if [ ! -s "$BUILD/scene.inc" ]; then
+  echo "No '==== SCENE START' / '==== SCENE END' section found in $SKETCH" >&2
+  exit 1
+fi
+
+g++ -O1 -std=c++17 -I "$BUILD" -o "$BUILD/harness" "$HERE/harness.cpp"
+(cd "$BUILD" && rm -f frame*.ppm && ./harness "$@")
+
+python3 - "$BUILD" "$(pwd)/preview.png" <<'EOF'
+import glob, sys
+from PIL import Image
+build, out_path = sys.argv[1], sys.argv[2]
+frames = [Image.open(f) for f in sorted(glob.glob(f"{build}/frame*.ppm"))]
+w, h, gap = frames[0].width, frames[0].height, 12
+sheet = Image.new("RGB", (len(frames) * (w + gap) + gap, h + 2 * gap), (128, 128, 128))
+for i, f in enumerate(frames):
+    sheet.paste(f, (gap + i * (w + gap), gap))
+sheet.resize((sheet.width * 2, sheet.height * 2), Image.NEAREST).save(out_path)
+print(f"Wrote {out_path}")
+EOF
