@@ -33,7 +33,14 @@ if [ ! -s "$BUILD/scene.inc" ]; then
   exit 1
 fi
 
-g++ -O1 -std=c++17 -I "$BUILD" -o "$BUILD/harness" "$HERE/harness.cpp"
+# Use the sketch's screen size (its "#define SCREEN_W ..." and "SCREEN_H" lines)
+SIZE_FLAGS=()
+for NAME in SCREEN_W SCREEN_H; do
+  VALUE="$(sed -n "s/^#define[[:space:]]*$NAME[[:space:]]*\([0-9][0-9]*\).*/\1/p" "$SKETCH" | head -n 1)"
+  if [ -n "$VALUE" ]; then SIZE_FLAGS+=("-D$NAME=$VALUE"); fi
+done
+
+g++ -O1 -std=c++17 ${SIZE_FLAGS[@]+"${SIZE_FLAGS[@]}"} -I "$BUILD" -o "$BUILD/harness" "$HERE/harness.cpp"
 (cd "$BUILD" && rm -f frame*.ppm && ./harness "$@")
 
 python3 - "$BUILD" "$(pwd)/preview.png" <<'EOF'

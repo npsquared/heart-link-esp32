@@ -19,8 +19,14 @@
 
 #define RGB565(r, g, b) ((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3))
 #define DEG_TO_RAD 0.017453292519943295f
+// The screen size comes from the sketch's own #define SCREEN_W / SCREEN_H
+// (preview.sh passes them in); these are the defaults if it has none.
+#ifndef SCREEN_W
 #define SCREEN_W 172
+#endif
+#ifndef SCREEN_H
 #define SCREEN_H 320
+#endif
 using std::max;
 using std::min;
 
