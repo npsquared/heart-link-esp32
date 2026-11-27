@@ -1,0 +1,542 @@
+// Heart Link, touch-screen side (ESP32-S3-Touch-AMOLED-1.8).
+//
+// Pairs with heart_link_stick on the ESP32-S3-LCD-1.47. Tap the screen to send
+// a heart: little hearts float up from your finger, and the heart on the stick
+// starts beating. When the stick sends one back (its BOOT button), the heart
+// here beats and the message blinks.
+//
+// The two boards talk to each other directly over ESP-NOW, a radio feature of
+// the ESP32: no Wi-Fi network, router or internet needed. They just have to be
+// within Wi-Fi range of each other (roughly a house; further outdoors).
+//
+// Works on both versions of this board (original: SH8601 screen + FT3168
+// touch; V2: CO5300 screen + CST820 touch). It works out which one it's on by
+// itself; see BOARD_VERSION if that ever goes wrong.
+//
+// Both sketches must use the same LINK_CODE and LINK_CHANNEL (SETTINGS below).
+
+#include <Arduino_GFX_Library.h>
+#include <Wire.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+
+// ---- SETTINGS ---- (the message that blinks is MESSAGE, at the start of the drawing code)
+const uint32_t LINK_CODE = 4242;            // any number; must match heart_link_stick
+const uint8_t  LINK_CHANNEL = 1;            // Wi-Fi channel 1-13; must match too
+const unsigned long BEAT_SHOW_MS = 6000;    // how long the heart beats after one arrives
+const unsigned long DIM_AFTER_MS = 30000;   // dim the screen after 30 s of nothing happening
+const unsigned long OFF_AFTER_MS = 300000;  // and turn it off after 5 minutes (tap or a heart wakes it)
+const uint8_t BRIGHT = 200;                 // screen brightness, 0-255
+const uint8_t DIM = 40;
+const int BOARD_VERSION = 0;   // 0 = detect automatically, 1 = original board, 2 = V2 board
+
+// ---- Pin numbers: how this board is physically wired ----
+#define LCD_SDIO0 4     // the screen uses QSPI: a clock plus 4 data lines
+#define LCD_SDIO1 5
+#define LCD_SDIO2 6
+#define LCD_SDIO3 7
+#define LCD_SCLK  11
+#define LCD_CS    12
+#define I2C_SDA   15    // touch, IO expander, power chip, clock and motion sensor share this bus
+#define I2C_SCL   14
+
+#define EXPANDER_ADDR 0x20   // TCA9554 IO expander: holds the screen and touch chip in reset
+#define TOUCH_ADDR_V1 0x38   // FT3168 touch chip (original board)
+#define TOUCH_ADDR_V2 0x15   // CST820 touch chip (V2 board)
+
+#define SCREEN_W  368
+#define SCREEN_H  448
+
+Arduino_DataBus *bus = new Arduino_ESP32QSPI(LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3);
+Arduino_OLED *panel = nullptr;   // created in setup(), once we know which screen chip is fitted
+Arduino_Canvas *gfx = nullptr;   // off-screen frame (in PSRAM), copied to the screen each frame
+uint8_t touchAddr = 0;
+
+// ==== SCENE START ====
+// Pure drawing code: given a View (what should be on screen right now), draw
+// one frame onto the canvas. No timing, touch or radio logic in here.
+// The background is black: on an AMOLED, black pixels are switched off, so
+// they look deep black and use almost no power.
+
+// ---- SETTING: the message ----
+const char *MESSAGE = "Hi back! \x03";   // blinks while a heart beats (\x03 is a heart; 15 characters fit)
+
+const uint16_t COL_BG      = RGB565(0, 0, 0);
+const uint16_t COL_TEXT    = RGB565(255, 220, 0);   // yellow
+const uint16_t COL_SHINE   = RGB565(255, 140, 150); // light pink highlight
+const uint16_t COL_DIMTEXT = RGB565(120, 120, 140); // grey for hints
+const uint16_t COL_GOOD    = RGB565(60, 220, 110);  // green
+const uint16_t COL_BAD     = RGB565(255, 110, 70);  // orange
+const uint16_t COL_HEART  = RGB565(230, 20, 40);   // red
+
+const int   HEART_X    = SCREEN_W / 2;
+const int   HEART_Y    = 235;
+const float HEART_SIZE = 95;      // pixels per maths unit
+const float BEAT_GROW  = 0.18;    // grows up to 18% bigger on a beat
+
+const unsigned long SPARK_LIFE_MS = 1400;   // how long a floating heart lasts
+const int MAX_SPARKS = 24;
+
+// The little hearts that float up from where you tapped
+struct Spark {
+  float x, y;          // where it started
+  float vx, vy;        // speed, pixels per second
+  unsigned long born;  // millis() when it appeared
+  bool alive;
+};
+Spark sparks[MAX_SPARKS];
+
+// What the bottom line says about the last heart we sent
+enum Footer : uint8_t { FOOT_HINT, FOOT_SENDING, FOOT_DELIVERED, FOOT_FAILED };
+
+struct View {
+  unsigned long now;
+  bool  linked;      // heard from the other board recently
+  bool  beating;     // a heart arrived: beat for a while
+  float beat;        // 0 = resting, 1 = fully expanded
+  float breath;      // 0-1, slow "breathing" while waiting
+  bool  showText;    // blink state of the message
+  int   sent, received;
+  Footer footer;
+  int   ox, oy;      // shifts everything a few pixels now and then (see loop())
+};
+
+// The floating hearts' pink, faded towards black (f = 1 full, 0 black)
+uint16_t sparkShade(float f) {
+  if (f < 0) f = 0;
+  if (f > 1) f = 1;
+  return RGB565((int)(255 * f), (int)(120 * f), (int)(160 * f));
+}
+
+void drawCentered(const char *text, int x, int y, int size, uint16_t color) {
+  gfx->setTextSize(size);
+  gfx->setTextColor(color);
+  int16_t bx, by;
+  uint16_t bw, bh;
+  gfx->getTextBounds(text, 0, 0, &bx, &by, &bw, &bh);
+  gfx->setCursor(x - bw / 2, y);
+  gfx->print(text);
+}
+
+// Every point (x, y) where (x² + y² - 1)³ - x²·y³ <= 0 is inside a heart.
+// We scan rows of pixels and draw each row's "inside" run as one line.
+bool insideHeart(float x, float y) {
+  float a = x * x + y * y - 1;
+  return a * a * a - x * x * y * y * y <= 0;
+}
+
+void drawHeart(int cx, int cy, float size, uint16_t color) {
+  int reach = size * 1.3f;
+  cy += size * 0.12f;   // the maths heart sits a bit high; nudge it to look centred
+  for (int py = cy - reach; py <= cy + reach; py++) {
+    float y = -(py - cy) / size;
+    int runStart = -1;
+    for (int px = cx - reach; px <= cx + reach + 1; px++) {
+      float x = (px - cx) / size;
+      bool inside = px <= cx + reach && insideHeart(x, y);
+      if (inside && runStart < 0) runStart = px;
+      if (!inside && runStart >= 0) {
+        gfx->drawFastHLine(runStart, py, px - runStart, color);
+        runStart = -1;
+      }
+    }
+  }
+}
+
+void drawSparks(unsigned long now) {
+  for (auto &s : sparks) {
+    if (!s.alive || now - s.born >= SPARK_LIFE_MS) continue;
+    float t = (now - s.born) / 1000.0f;            // seconds since it appeared
+    float age = t * 1000.0f / SPARK_LIFE_MS;       // 0 -> 1 over its life
+    float x = s.x + s.vx * t;
+    float y = s.y + s.vy * t - 60 * t * t;         // speeds up as it floats away
+    drawHeart(x, y, 11 * (1 - 0.5f * age), sparkShade(1 - age));
+  }
+}
+
+void drawView(const View &v) {
+  gfx->fillScreen(COL_BG);
+  int cx = SCREEN_W / 2 + v.ox;
+
+  // Top: is the other board in range?
+  const char *status = v.linked ? "Stick linked" : "Looking for the stick...";
+  gfx->setTextSize(2);
+  int16_t bx, by;
+  uint16_t bw, bh;
+  gfx->getTextBounds(status, 0, 0, &bx, &by, &bw, &bh);
+  int sx = cx - (bw + 18) / 2;
+  gfx->fillCircle(sx + 5, 31 + v.oy, 5, v.linked ? COL_GOOD : COL_DIMTEXT);
+  gfx->setCursor(sx + 18, 24 + v.oy);
+  gfx->setTextColor(v.linked ? COL_GOOD : COL_DIMTEXT);
+  gfx->print(status);
+
+  if (v.beating && v.showText) drawCentered(MESSAGE, cx, 72 + v.oy, 4, COL_TEXT);
+
+  // The heart: beats when one arrives or when you tap, breathes gently otherwise
+  float size = v.beating ? HEART_SIZE * (1 + BEAT_GROW * v.beat)
+                         : HEART_SIZE * (0.9f + 0.03f * v.breath + BEAT_GROW * v.beat);
+  int hx = HEART_X + v.ox, hy = HEART_Y + v.oy;
+  drawHeart(hx, hy, size, COL_HEART);
+  gfx->fillEllipse(hx - size * 0.55f, hy - size * 0.55f, size * 0.17f, size * 0.10f, COL_SHINE);
+
+  drawSparks(v.now);
+
+  switch (v.footer) {
+    case FOOT_HINT:      drawCentered("Tap to send a heart", cx, 384 + v.oy, 2, COL_DIMTEXT); break;
+    case FOOT_SENDING:   drawCentered("Sending...", cx, 384 + v.oy, 2, COL_TEXT); break;
+    case FOOT_DELIVERED: drawCentered("Delivered \x03", cx, 384 + v.oy, 2, COL_GOOD); break;
+    case FOOT_FAILED:    drawCentered("Didn't arrive. Try again?", cx, 384 + v.oy, 2, COL_BAD); break;
+  }
+
+  if (v.sent > 0 || v.received > 0) {
+    char counts[40];
+    snprintf(counts, sizeof counts, "sent %d   got %d", v.sent, v.received);
+    drawCentered(counts, cx, 414 + v.oy, 2, COL_DIMTEXT);
+  }
+}
+
+#ifdef PREVIEW
+// Only used by tools/preview. 0 = waiting, 1 = just tapped (hearts floating
+// up), 2 = a heart arrived from the stick, 3 = the stick is out of range.
+void drawScene(float value, bool) {
+  int demo = value;
+  View v = {};
+  v.now = 10000;
+  v.linked = demo != 3;
+  v.beating = demo == 2;
+  v.beat = demo == 2 ? 0.9f : (demo == 1 ? 0.6f : 0);
+  v.breath = 0.5f;
+  v.showText = true;
+  v.sent = demo == 0 ? 0 : 5;
+  v.received = demo == 0 ? 0 : 2;
+  v.footer = demo == 0 ? FOOT_HINT : demo == 1 ? FOOT_DELIVERED : demo == 2 ? FOOT_HINT : FOOT_FAILED;
+  for (auto &s : sparks) s.alive = false;
+  if (demo == 1) {
+    for (int i = 0; i < 10; i++) {
+      float a = (i - 4.5f) * 0.3f;
+      sparks[i] = {250, 300, sinf(a) * 130, -150 - (i % 3) * 40.0f, v.now - 200 - (i % 4) * 150, true};
+    }
+  }
+  drawView(v);
+}
+#endif
+// ==== SCENE END ====
+
+// ==== LINK START (keep identical in heart_link_stick and heart_link_amoled) ====
+// The boards broadcast small messages to each other over ESP-NOW:
+//   HELLO  every 2 s, so each side knows the other is in range
+//   HEART  a heart; it's re-sent a few times until the other side confirms
+//   GOT_IT the confirmation ("I got heart number N")
+// Radio messages can get lost, which is why a heart is retried, and why each
+// one carries a number: a heart that arrives twice is only counted once.
+
+enum : uint8_t { MSG_HELLO = 1, MSG_HEART = 2, MSG_GOT_IT = 3 };
+
+struct __attribute__((packed)) LinkMsg {
+  uint32_t magic;   // identifies our messages, so other ESP-NOW gadgets are ignored
+  uint8_t  kind;    // MSG_...
+  uint16_t seq;     // which heart this is about
+};
+
+const uint32_t LINK_MAGIC = 0x48524C01u ^ LINK_CODE;   // "HRL" + version 1, mixed with LINK_CODE
+const uint8_t  BROADCAST_ADDR[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+const unsigned long HELLO_EVERY_MS  = 2000;
+const unsigned long LINK_TIMEOUT_MS = 7000;   // "searching" if nothing heard for this long
+const unsigned long RETRY_MS        = 250;
+const int           MAX_TRIES       = 8;      // ~2 s of trying before "not delivered"
+
+enum SendState { SEND_IDLE, SEND_PENDING, SEND_DELIVERED, SEND_FAILED };
+
+QueueHandle_t inbox;              // the radio hands messages over here
+unsigned long lastHeardMs = 0;
+bool everHeard = false;
+uint16_t nextSeq;                 // number for the next heart we send
+uint16_t sendingSeq;              // the heart we're trying to deliver
+int sendTries = 0;
+unsigned long lastTryMs = 0;
+SendState sendState = SEND_IDLE;
+unsigned long sendStateMs = 0;    // when sendState last changed
+int32_t lastHeartSeq = -1;        // the last heart we received (to ignore repeats)
+
+// Runs in the Wi-Fi task, not in loop(): just pass the message on
+void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  if (len != sizeof(LinkMsg)) return;
+  LinkMsg m;
+  memcpy(&m, data, sizeof m);
+  if (m.magic != LINK_MAGIC) return;
+  xQueueSend(inbox, &m, 0);
+}
+
+void sendMsg(uint8_t kind, uint16_t seq) {
+  LinkMsg m = {LINK_MAGIC, kind, seq};
+  esp_now_send(BROADCAST_ADDR, (const uint8_t *)&m, sizeof m);
+}
+
+bool linkBegin() {
+  inbox = xQueueCreate(16, sizeof(LinkMsg));
+  nextSeq = esp_random();   // random start, so a restarted board's hearts aren't taken as repeats
+  WiFi.mode(WIFI_STA);      // the radio on, but not joining any network
+  WiFi.setSleep(false);
+  esp_wifi_set_channel(LINK_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  if (esp_now_init() != ESP_OK) return false;
+  esp_now_register_recv_cb(onReceive);
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, BROADCAST_ADDR, 6);
+  peer.channel = LINK_CHANNEL;
+  peer.ifidx = WIFI_IF_STA;
+  peer.encrypt = false;
+  return esp_now_add_peer(&peer) == ESP_OK;
+}
+
+bool linkUp(unsigned long now) {
+  return everHeard && now - lastHeardMs < LINK_TIMEOUT_MS;
+}
+
+void sendHeart(unsigned long now) {
+  sendingSeq = nextSeq++;
+  sendTries = 0;
+  lastTryMs = now - RETRY_MS;   // send the first try straight away
+  sendState = SEND_PENDING;
+  sendStateMs = now;
+}
+
+// Call every loop(). Returns true when a new heart has just arrived.
+bool linkUpdate(unsigned long now) {
+  bool gotHeart = false;
+  LinkMsg m;
+  while (xQueueReceive(inbox, &m, 0)) {
+    lastHeardMs = now;
+    everHeard = true;
+    if (m.kind == MSG_HEART) {
+      sendMsg(MSG_GOT_IT, m.seq);   // confirm every copy, so the sender stops retrying
+      if (m.seq != lastHeartSeq) {
+        lastHeartSeq = m.seq;
+        gotHeart = true;
+      }
+    } else if (m.kind == MSG_GOT_IT && sendState == SEND_PENDING && m.seq == sendingSeq) {
+      sendState = SEND_DELIVERED;
+      sendStateMs = now;
+    }
+  }
+
+  if (sendState == SEND_PENDING && now - lastTryMs >= RETRY_MS) {
+    if (sendTries >= MAX_TRIES) {
+      sendState = SEND_FAILED;
+      sendStateMs = now;
+    } else {
+      sendMsg(MSG_HEART, sendingSeq);
+      sendTries++;
+      lastTryMs = now;
+    }
+  }
+
+  static unsigned long lastHello = 0;
+  if (now - lastHello >= HELLO_EVERY_MS) {
+    lastHello = now;
+    sendMsg(MSG_HELLO, 0);
+  }
+  return gotHeart;
+}
+// ==== LINK END ====
+
+// ---- Board start-up: IO expander, touch chip, screen ----
+
+void i2cWrite(uint8_t addr, uint8_t reg, uint8_t value) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  Wire.write(value);
+  Wire.endTransmission();
+}
+
+uint8_t i2cRead(uint8_t addr, uint8_t reg) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  Wire.endTransmission();
+  Wire.requestFrom(addr, (uint8_t)1);
+  return Wire.available() ? Wire.read() : 0;
+}
+
+bool i2cPresent(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission() == 0;
+}
+
+// The screen and touch chip are held in reset by pins 0-2 of the IO expander.
+// Pulse them low, then high, to start both chips (as Waveshare's examples do).
+void releaseResets() {
+  const uint8_t PINS = 0b00000111;
+  i2cWrite(EXPANDER_ADDR, 0x03, i2cRead(EXPANDER_ADDR, 0x03) & ~PINS);   // config: pins 0-2 are outputs
+  uint8_t out = i2cRead(EXPANDER_ADDR, 0x01);
+  i2cWrite(EXPANDER_ADDR, 0x01, out & ~PINS);                             // low = reset
+  delay(20);
+  i2cWrite(EXPANDER_ADDR, 0x01, out | PINS);                              // high = run
+  delay(200);   // give the chips time to start
+}
+
+// Which board is this? The touch chip gives it away: each version has a
+// different one, at a different I2C address.
+int detectBoardVersion() {
+  if (BOARD_VERSION != 0) return BOARD_VERSION;
+  for (int attempt = 0; attempt < 10; attempt++) {
+    if (i2cPresent(TOUCH_ADDR_V1)) return 1;
+    if (i2cPresent(TOUCH_ADDR_V2)) return 2;
+    delay(100);
+  }
+  Serial.println("No touch chip found; assuming the original board. Set BOARD_VERSION if the screen stays black.");
+  return 1;
+}
+
+// Both touch chips keep the finger count at register 0x02 and the first
+// finger's position in the next 4 bytes. Returns true while a finger is down.
+bool readTouch(int &x, int &y) {
+  Wire.beginTransmission(touchAddr);
+  Wire.write(0x02);
+  if (Wire.endTransmission() != 0) return false;
+  if (Wire.requestFrom(touchAddr, (uint8_t)5) != 5) return false;
+  uint8_t b[5];
+  for (auto &value : b) value = Wire.read();
+  int fingers = b[0] & 0x0F;
+  if (fingers < 1 || fingers > 2) return false;
+  x = ((b[1] & 0x0F) << 8) | b[2];
+  y = ((b[3] & 0x0F) << 8) | b[4];
+  return x < SCREEN_W && y < SCREEN_H;
+}
+
+// ---- Timing ----
+const unsigned long FRAME_MS = 33;           // ~30 frames per second
+const unsigned long TOUCH_EVERY_MS = 20;     // check the touch chip 50 times a second
+const unsigned long BEAT_MS = 1000;          // 60 beats per minute
+const unsigned long BLINK_MS = 500;
+const unsigned long RESULT_SHOW_MS = 2500;   // how long "Delivered" etc. stay up
+const unsigned long MIN_TAP_GAP_MS = 150;    // ignore taps closer together than this
+
+unsigned long lastFrame = 0, lastTouchCheck = 0, lastTapMs = 0;
+unsigned long beatStart = 0;
+bool everBeat = false, everTapped = false, fingerDown = false;
+unsigned long lastActivity = 0;
+int sent = 0, received = 0;
+uint8_t brightness = 0;
+
+// A smooth 0 -> 1 -> 0 bump, lasting `length` of the cycle from `start`
+float bump(float t, float start, float length) {
+  if (t < start || t > start + length) return 0;
+  return sinf((t - start) / length * PI);
+}
+
+// "Lub-dub", then a pause: how expanded the heart is (0-1), `ms` into the beating
+float heartbeat(unsigned long ms) {
+  float t = (ms % BEAT_MS) / (float)BEAT_MS;
+  return max(bump(t, 0.00, 0.14), bump(t, 0.20, 0.14) * 0.6f);
+}
+
+void setBrightness(uint8_t level) {
+  if (level != brightness) panel->setBrightness(level);
+  brightness = level;
+}
+
+void wake(unsigned long now) {
+  lastActivity = now;
+  setBrightness(BRIGHT);
+}
+
+float randomBetween(float lo, float hi) {
+  return lo + (hi - lo) * (esp_random() / 4294967295.0f);
+}
+
+void spawnSparks(int x, int y, unsigned long now) {
+  int made = 0;
+  for (auto &s : sparks) {
+    if (s.alive && now - s.born < SPARK_LIFE_MS) continue;   // still in use
+    s = {(float)x, (float)y, randomBetween(-120, 120), randomBetween(-260, -120), now, true};
+    if (++made == 8) break;
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+  releaseResets();
+  int version = detectBoardVersion();
+  touchAddr = version == 2 ? TOUCH_ADDR_V2 : TOUCH_ADDR_V1;
+  if (version == 2) {
+    i2cWrite(touchAddr, 0xFE, 0x01);   // CST820: don't doze off, so it always answers
+    panel = new Arduino_CO5300(bus, GFX_NOT_DEFINED, 0, SCREEN_W, SCREEN_H, 16, 0, 0, 0);
+  } else {
+    panel = new Arduino_SH8601(bus, GFX_NOT_DEFINED, 0, SCREEN_W, SCREEN_H);
+  }
+  Serial.printf("Board version %d detected\n", version);
+
+  gfx = new Arduino_Canvas(SCREEN_W, SCREEN_H, panel);
+  if (!gfx->begin()) {   // starts the screen AND allocates the frame
+    Serial.println("Display/canvas init failed! Is Tools > PSRAM set to OPI PSRAM?");
+  }
+  wake(millis());
+
+  if (!linkBegin()) Serial.println("ESP-NOW failed to start");
+  Serial.printf("Heart Link (AMOLED) ready on channel %d, link code %lu\n",
+                LINK_CHANNEL, (unsigned long)LINK_CODE);
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  if (linkUpdate(now)) {
+    received++;
+    beatStart = now;
+    everBeat = true;
+    wake(now);
+    Serial.printf("Heart received (%d so far)\n", received);
+  }
+
+  // A tap (finger going down) sends a heart. A tap while the screen is off only wakes it.
+  if (now - lastTouchCheck >= TOUCH_EVERY_MS) {
+    lastTouchCheck = now;
+    int x, y;
+    bool down = readTouch(x, y);
+    if (down && !fingerDown && now - lastTapMs >= MIN_TAP_GAP_MS) {
+      lastTapMs = now;
+      bool wasOff = brightness == 0;
+      wake(now);
+      if (!wasOff) {
+        sendHeart(now);
+        sent++;
+        everTapped = true;
+        spawnSparks(x, y, now);
+        Serial.printf("Tap at %d,%d: sending a heart\n", x, y);
+      }
+    }
+    fingerDown = down;
+  }
+
+  if (now - lastActivity > OFF_AFTER_MS) setBrightness(0);
+  else if (now - lastActivity > DIM_AFTER_MS) setBrightness(DIM);
+
+  if (now - lastFrame < FRAME_MS) return;
+  lastFrame = now;
+  if (brightness == 0) return;   // screen off: nothing to draw
+
+  View v;
+  v.now = now;
+  v.linked = linkUp(now);
+  v.beating = everBeat && now - beatStart < BEAT_SHOW_MS;
+  float tapPulse = everTapped ? bump((now - lastTapMs) / 350.0f, 0, 1) : 0;
+  v.beat = max(v.beating ? heartbeat(now - beatStart) : 0.0f, tapPulse);
+  v.breath = 0.5f - 0.5f * cosf(now / 4000.0f * 2 * PI);
+  v.showText = ((now - beatStart) / BLINK_MS) % 2 == 0;
+  v.sent = sent;
+  v.received = received;
+  v.footer = FOOT_HINT;
+  if (sendState == SEND_PENDING) v.footer = FOOT_SENDING;
+  else if (now - sendStateMs < RESULT_SHOW_MS && sendState == SEND_DELIVERED) v.footer = FOOT_DELIVERED;
+  else if (now - sendStateMs < RESULT_SHOW_MS && sendState == SEND_FAILED) v.footer = FOOT_FAILED;
+  // AMOLED pixels that show the same thing for hours can leave a faint ghost
+  // ("burn-in"). Moving everything by a pixel or two every minute avoids that.
+  unsigned long minute = now / 60000;
+  v.ox = (int)(minute % 5) - 2;
+  v.oy = (int)((minute / 5) % 5) - 2;
+
+  drawView(v);
+  gfx->flush();
+}
