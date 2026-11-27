@@ -1,8 +1,9 @@
 // Heart Link, touch-screen side (ESP32-S3-Touch-AMOLED-1.8).
 //
-// Pairs with heart_link_stick on the ESP32-S3-LCD-1.47. Tap the screen to send
-// a heart: little hearts float up from your finger, and the heart on the stick
-// starts beating. When the stick sends one back (its BOOT button), the heart
+// Pairs with heart_link_stick on the ESP32-S3-LCD-1.47. Tap the screen (or
+// press the BOOT button) to send a heart: the heart here beats once and lights
+// up, a ring and little hearts appear where you tapped, and the heart on the
+// stick starts beating. When the stick sends one back (its BOOT button), the heart
 // here beats and the message blinks.
 //
 // The two boards talk to each other directly over ESP-NOW, a radio feature of
@@ -40,6 +41,7 @@ const int BOARD_VERSION = 0;   // 0 = detect automatically, 1 = original board, 
 #define LCD_CS    12
 #define I2C_SDA   15    // touch, IO expander, power chip, clock and motion sensor share this bus
 #define I2C_SCL   14
+#define BOOT_BTN  0     // the BOOT button: reads LOW while pressed
 
 #define EXPANDER_ADDR 0x20   // TCA9554 IO expander: holds the screen and touch chip in reset
 #define TOUCH_ADDR_V1 0x38   // FT3168 touch chip (original board)
@@ -68,7 +70,8 @@ const uint16_t COL_SHINE   = RGB565(255, 140, 150); // light pink highlight
 const uint16_t COL_DIMTEXT = RGB565(120, 120, 140); // grey for hints
 const uint16_t COL_GOOD    = RGB565(60, 220, 110);  // green
 const uint16_t COL_BAD     = RGB565(255, 110, 70);  // orange
-const uint16_t COL_HEART  = RGB565(230, 20, 40);   // red
+const uint8_t HEART_RGB[3] = {230, 20, 40};    // red
+const uint8_t FLASH_RGB[3] = {255, 170, 190};  // the light pink it flashes to when you send
 
 const int   HEART_X    = SCREEN_W / 2;
 const int   HEART_Y    = 235;
@@ -100,7 +103,18 @@ struct View {
   int   sent, received;
   Footer footer;
   int   ox, oy;      // shifts everything a few pixels now and then (see loop())
+  float flash;       // 0-1: the heart lights up for a moment after you send
+  float ring;        // 0-1: how far the ring around your finger has spread, or -1 for no ring
+  int   ringX, ringY;
 };
+
+// A colour part way between two colours (f = 0 gives a, f = 1 gives b)
+uint16_t mixColor(const uint8_t a[3], const uint8_t b[3], float f) {
+  if (f < 0) f = 0;
+  if (f > 1) f = 1;
+  return RGB565((int)(a[0] + (b[0] - a[0]) * f), (int)(a[1] + (b[1] - a[1]) * f),
+                (int)(a[2] + (b[2] - a[2]) * f));
+}
 
 // The floating hearts' pink, faded towards black (f = 1 full, 0 black)
 uint16_t sparkShade(float f) {
@@ -144,6 +158,15 @@ void drawHeart(int cx, int cy, float size, uint16_t color) {
   }
 }
 
+// A ring that spreads out from where you tapped and fades: "got it!"
+void drawRing(int x, int y, float age) {
+  if (age < 0 || age >= 1) return;
+  int r = 16 + age * 70;
+  int level = 255 * (1 - age);   // white, fading to black
+  uint16_t color = RGB565(level, level, level);
+  for (int i = 0; i < 3; i++) gfx->drawCircle(x, y, r - i, color);   // 3 pixels thick
+}
+
 void drawSparks(unsigned long now) {
   for (auto &s : sparks) {
     if (!s.alive || now - s.born >= SPARK_LIFE_MS) continue;
@@ -177,9 +200,10 @@ void drawView(const View &v) {
   float size = v.beating ? HEART_SIZE * (1 + BEAT_GROW * v.beat)
                          : HEART_SIZE * (0.9f + 0.03f * v.breath + BEAT_GROW * v.beat);
   int hx = HEART_X + v.ox, hy = HEART_Y + v.oy;
-  drawHeart(hx, hy, size, COL_HEART);
+  drawHeart(hx, hy, size, mixColor(HEART_RGB, FLASH_RGB, v.flash));
   gfx->fillEllipse(hx - size * 0.55f, hy - size * 0.55f, size * 0.17f, size * 0.10f, COL_SHINE);
 
+  drawRing(v.ringX, v.ringY, v.ring);
   drawSparks(v.now);
 
   switch (v.footer) {
@@ -197,8 +221,9 @@ void drawView(const View &v) {
 }
 
 #ifdef PREVIEW
-// Only used by tools/preview. 0 = waiting, 1 = just tapped (hearts floating
-// up), 2 = a heart arrived from the stick, 3 = the stick is out of range.
+// Only used by tools/preview. 0 = waiting, 1 = just tapped (heart lit up,
+// ring and hearts floating up), 2 = a heart arrived from the stick,
+// 3 = the stick is out of range.
 void drawScene(float value, bool) {
   int demo = value;
   View v = {};
@@ -211,6 +236,10 @@ void drawScene(float value, bool) {
   v.sent = demo == 0 ? 0 : 5;
   v.received = demo == 0 ? 0 : 2;
   v.footer = demo == 0 ? FOOT_HINT : demo == 1 ? FOOT_DELIVERED : demo == 2 ? FOOT_HINT : FOOT_FAILED;
+  v.flash = demo == 1 ? 0.6f : 0;
+  v.ring = demo == 1 ? 0.35f : -1;
+  v.ringX = 250;
+  v.ringY = 300;
   for (auto &s : sparks) s.alive = false;
   if (demo == 1) {
     for (int i = 0; i < 10; i++) {
@@ -410,10 +439,17 @@ const unsigned long BEAT_MS = 1000;          // 60 beats per minute
 const unsigned long BLINK_MS = 500;
 const unsigned long RESULT_SHOW_MS = 2500;   // how long "Delivered" etc. stay up
 const unsigned long MIN_TAP_GAP_MS = 150;    // ignore taps closer together than this
+const unsigned long TAP_BEAT_MS = 700;       // the single "lub-dub" when you send
+const unsigned long FLASH_MS = 450;          // how long the heart stays lit up
+const unsigned long RING_MS = 600;           // how long the ring takes to spread and fade
 
 unsigned long lastFrame = 0, lastTouchCheck = 0, lastTapMs = 0;
 unsigned long beatStart = 0;
-bool everBeat = false, everTapped = false, fingerDown = false;
+unsigned long lastSendMs = 0;   // when we last sent a heart (for the feedback)
+int sendX = 0, sendY = 0;       // and where: the tap, or the middle of the heart
+bool everBeat = false, everSent = false, fingerDown = false;
+bool lastButton = false;
+unsigned long buttonChangedMs = 0;
 unsigned long lastActivity = 0;
 int sent = 0, received = 0;
 uint8_t brightness = 0;
@@ -440,6 +476,12 @@ void wake(unsigned long now) {
   setBrightness(BRIGHT);
 }
 
+// One "lub-dub" right after you send, so you can see your tap counted
+float sendBeat(unsigned long ms) {
+  float t = ms / (float)TAP_BEAT_MS;
+  return max(bump(t, 0.00, 0.30), bump(t, 0.40, 0.30) * 0.7f);
+}
+
 float randomBetween(float lo, float hi) {
   return lo + (hi - lo) * (esp_random() / 4294967295.0f);
 }
@@ -453,8 +495,25 @@ void spawnSparks(int x, int y, unsigned long now) {
   }
 }
 
+// Send a heart, with feedback starting at (x, y). If the screen is off, this
+// only wakes it (the first tap on a dark screen shouldn't send anything).
+void sendFrom(int x, int y, unsigned long now, const char *how) {
+  bool wasOff = brightness == 0;
+  wake(now);
+  if (wasOff) return;
+  sendHeart(now);
+  sent++;
+  everSent = true;
+  lastSendMs = now;
+  sendX = x;
+  sendY = y;
+  spawnSparks(x, y, now);
+  Serial.printf("%s: sending a heart\n", how);
+}
+
 void setup() {
   Serial.begin(115200);
+  pinMode(BOOT_BTN, INPUT_PULLUP);
 
   Wire.begin(I2C_SDA, I2C_SCL);
   releaseResets();
@@ -490,24 +549,26 @@ void loop() {
     Serial.printf("Heart received (%d so far)\n", received);
   }
 
-  // A tap (finger going down) sends a heart. A tap while the screen is off only wakes it.
+  // A tap (finger going down) sends a heart
   if (now - lastTouchCheck >= TOUCH_EVERY_MS) {
     lastTouchCheck = now;
     int x, y;
     bool down = readTouch(x, y);
     if (down && !fingerDown && now - lastTapMs >= MIN_TAP_GAP_MS) {
       lastTapMs = now;
-      bool wasOff = brightness == 0;
-      wake(now);
-      if (!wasOff) {
-        sendHeart(now);
-        sent++;
-        everTapped = true;
-        spawnSparks(x, y, now);
-        Serial.printf("Tap at %d,%d: sending a heart\n", x, y);
-      }
+      char how[32];
+      snprintf(how, sizeof how, "Tap at %d,%d", x, y);
+      sendFrom(x, y, now, how);
     }
     fingerDown = down;
+  }
+
+  // So does a press of the BOOT button (ignoring contact bounce)
+  bool pressed = digitalRead(BOOT_BTN) == LOW;
+  if (pressed != lastButton && now - buttonChangedMs > 40) {
+    lastButton = pressed;
+    buttonChangedMs = now;
+    if (pressed) sendFrom(HEART_X, HEART_Y, now, "BOOT button");
   }
 
   if (now - lastActivity > OFF_AFTER_MS) setBrightness(0);
@@ -521,8 +582,13 @@ void loop() {
   v.now = now;
   v.linked = linkUp(now);
   v.beating = everBeat && now - beatStart < BEAT_SHOW_MS;
-  float tapPulse = everTapped ? bump((now - lastTapMs) / 350.0f, 0, 1) : 0;
-  v.beat = max(v.beating ? heartbeat(now - beatStart) : 0.0f, tapPulse);
+  unsigned long sinceSend = now - lastSendMs;
+  float sentPulse = everSent && sinceSend < TAP_BEAT_MS ? sendBeat(sinceSend) : 0;
+  v.beat = max(v.beating ? heartbeat(now - beatStart) : 0.0f, sentPulse);
+  v.flash = everSent && sinceSend < FLASH_MS ? 1 - sinceSend / (float)FLASH_MS : 0;
+  v.ring = everSent && sinceSend < RING_MS ? sinceSend / (float)RING_MS : -1;
+  v.ringX = sendX;
+  v.ringY = sendY;
   v.breath = 0.5f - 0.5f * cosf(now / 4000.0f * 2 * PI);
   v.showText = ((now - beatStart) / BLINK_MS) % 2 == 0;
   v.sent = sent;
