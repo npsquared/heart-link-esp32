@@ -7,9 +7,10 @@
 // speaker plays a little music-box chime, and the heart here beats and the
 // message blinks.
 //
-// The two boards talk to each other directly over ESP-NOW, a radio feature of
-// the ESP32: no Wi-Fi network, router or internet needed. They just have to be
-// within Wi-Fi range of each other (roughly a house; further outdoors).
+// Near each other, the boards talk directly by radio (ESP-NOW, with Espressif's
+// long-range mode): no router or internet needed. Far apart, for example in two
+// homes, they go through your own message server over the internet: see
+// heart_link_server/README.md, which also makes this sketch's secrets.h.
 //
 // Works on both versions of this board (original: SH8601 screen + FT3168
 // touch; V2: CO5300 screen + CST820 touch). It works out which one it's on by
@@ -22,12 +23,16 @@
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
+#include <WiFiMulti.h>
+#include "mqtt_client.h"   // the MQTT client built into the ESP32 boards package
 #include <ESP_I2S.h>    // comes with the ESP32 boards package
 #include "es8311.h"     // the audio chip's driver, from Espressif (in this folder)
 
 // ---- SETTINGS ---- (the message that blinks is MESSAGE, at the start of the drawing code)
 const uint32_t LINK_CODE = 4242;            // any number; must match heart_link_stick
-const uint8_t  LINK_CHANNEL = 1;            // Wi-Fi channel 1-13; must match too
+const uint8_t  LINK_CHANNEL = 1;            // radio channel 1-13 while not on Wi-Fi; must match too
+const char *MY_NAME      = "amoled";  // this board's name on your server
+const char *PARTNER_NAME = "stick";   // the other board's
 const unsigned long BEAT_SHOW_MS = 6000;    // how long the heart beats after one arrives
 const unsigned long DIM_AFTER_MS = 30000;   // dim the screen after 30 s of nothing happening
 const unsigned long OFF_AFTER_MS = 300000;  // and turn it off after 5 minutes (tap or a heart wakes it)
@@ -82,6 +87,7 @@ const uint16_t COL_BG      = RGB565(0, 0, 0);
 const uint16_t COL_TEXT    = RGB565(255, 220, 0);   // yellow
 const uint16_t COL_SHINE   = RGB565(255, 140, 150); // light pink highlight
 const uint16_t COL_DIMTEXT = RGB565(120, 120, 140); // grey for hints
+const uint16_t COL_ONLINE  = RGB565(90, 180, 255); // light blue
 const uint16_t COL_GOOD    = RGB565(60, 220, 110);  // green
 const uint16_t COL_BAD     = RGB565(255, 110, 70);  // orange
 const uint8_t HEART_RGB[3] = {230, 20, 40};    // red
@@ -104,12 +110,15 @@ struct Spark {
 };
 Spark sparks[MAX_SPARKS];
 
+// How the boards are connected: nearby (direct radio), online (internet), or neither
+enum LinkStatus : uint8_t { LINK_NONE, LINK_ONLINE, LINK_NEARBY };
+
 // What the bottom line says about the last heart we sent
 enum Footer : uint8_t { FOOT_HINT, FOOT_SENDING, FOOT_DELIVERED, FOOT_FAILED };
 
 struct View {
   unsigned long now;
-  bool  linked;      // heard from the other board recently
+  LinkStatus link;  // can we reach the other board, and how
   bool  beating;     // a heart arrived: beat for a while
   float beat;        // 0 = resting, 1 = fully expanded
   float breath;      // 0-1, slow "breathing" while waiting
@@ -197,15 +206,16 @@ void drawView(const View &v) {
   int cx = SCREEN_W / 2 + v.ox;
 
   // Top: is the other board in range?
-  const char *status = v.linked ? "Stick linked" : "Looking for the stick...";
+  const char *status = v.link == LINK_NEARBY ? "Stick nearby" : v.link == LINK_ONLINE ? "Stick online" : "Looking for the stick...";
+  uint16_t statusColor = v.link == LINK_NEARBY ? COL_GOOD : v.link == LINK_ONLINE ? COL_ONLINE : COL_DIMTEXT;
   gfx->setTextSize(2);
   int16_t bx, by;
   uint16_t bw, bh;
   gfx->getTextBounds(status, 0, 0, &bx, &by, &bw, &bh);
   int sx = cx - (bw + 18) / 2;
-  gfx->fillCircle(sx + 5, 31 + v.oy, 5, v.linked ? COL_GOOD : COL_DIMTEXT);
+  gfx->fillCircle(sx + 5, 31 + v.oy, 5, statusColor);
   gfx->setCursor(sx + 18, 24 + v.oy);
-  gfx->setTextColor(v.linked ? COL_GOOD : COL_DIMTEXT);
+  gfx->setTextColor(statusColor);
   gfx->print(status);
 
   if (v.beating && v.showText) drawCentered(MESSAGE, cx, 72 + v.oy, 4, COL_TEXT);
@@ -235,14 +245,14 @@ void drawView(const View &v) {
 }
 
 #ifdef PREVIEW
-// Only used by tools/preview. 0 = waiting, 1 = just tapped (heart lit up,
-// ring and hearts floating up), 2 = a heart arrived from the stick,
+// Only used by tools/preview. 0 = waiting, 1 = just tapped while linked over
+// the internet (heart lit up, ring and hearts floating up), 2 = a heart arrived from the stick,
 // 3 = the stick is out of range.
 void drawScene(float value, bool) {
   int demo = value;
   View v = {};
   v.now = 10000;
-  v.linked = demo != 3;
+  v.link = demo == 3 ? LINK_NONE : demo == 1 ? LINK_ONLINE : LINK_NEARBY;
   v.beating = demo == 2;
   v.beat = demo == 2 ? 0.9f : (demo == 1 ? 0.6f : 0);
   v.breath = 0.5f;
@@ -267,12 +277,33 @@ void drawScene(float value, bool) {
 // ==== SCENE END ====
 
 // ==== LINK START (keep identical in heart_link_stick and heart_link_amoled) ====
-// The boards broadcast small messages to each other over ESP-NOW:
-//   HELLO  every 2 s, so each side knows the other is in range
-//   HEART  a heart; it's re-sent a few times until the other side confirms
-//   GOT_IT the confirmation ("I got heart number N")
-// Radio messages can get lost, which is why a heart is retried, and why each
-// one carries a number: a heart that arrives twice is only counted once.
+// How the two boards reach each other. Two routes, used side by side:
+//
+//  1. Direct radio (ESP-NOW), when the boards are near each other. Messages
+//     alternate between Espressif's long-range mode (about 2-2.5x the range of
+//     ordinary Wi-Fi) and the ordinary rate, so they get through whichever one
+//     the other board can hear.
+//  2. The internet (MQTT), through your own Mosquitto server, at any distance.
+//     Needs secrets.h (see secrets.example.h and heart_link_server/README.md).
+//
+// Every heart goes both ways at once. Each heart carries a number, so one that
+// arrives twice (or by both routes) is only counted once.
+//
+// Messages:
+//   HELLO  every second over the radio, so each side knows the other is nearby
+//   HEART  a heart; re-sent a few times until the other side confirms
+//   GOT_IT the confirmation ("I got heart number N"), sent back the way it came
+
+struct WifiNetwork {
+  const char *ssid;
+  const char *password;
+};
+#if __has_include("secrets.h")
+#include "secrets.h"
+#define HAVE_INTERNET 1
+#else
+#define HAVE_INTERNET 0    // no secrets.h: direct radio only
+#endif
 
 enum : uint8_t { MSG_HELLO = 1, MSG_HEART = 2, MSG_GOT_IT = 3 };
 
@@ -282,17 +313,23 @@ struct __attribute__((packed)) LinkMsg {
   uint16_t seq;     // which heart this is about
 };
 
+enum Route : uint8_t { VIA_RADIO, VIA_INTERNET };
+struct Inbound {
+  LinkMsg msg;
+  Route via;
+};
+
 const uint32_t LINK_MAGIC = 0x48524C01u ^ LINK_CODE;   // "HRL" + version 1, mixed with LINK_CODE
 const uint8_t  BROADCAST_ADDR[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-const unsigned long HELLO_EVERY_MS  = 2000;
-const unsigned long LINK_TIMEOUT_MS = 7000;   // "searching" if nothing heard for this long
+const unsigned long HELLO_EVERY_MS  = 1000;
+const unsigned long LINK_TIMEOUT_MS = 7000;   // not "nearby" if nothing heard for this long
 const unsigned long RETRY_MS        = 250;
-const int           MAX_TRIES       = 8;      // ~2 s of trying before "not delivered"
+const int           MAX_TRIES       = 12;     // ~3 s of trying before "not delivered"
 
 enum SendState { SEND_IDLE, SEND_PENDING, SEND_DELIVERED, SEND_FAILED };
 
-QueueHandle_t inbox;              // the radio hands messages over here
-unsigned long lastHeardMs = 0;
+QueueHandle_t inbox;              // the radio and the internet hand messages over here
+unsigned long lastHeardMs = 0;    // last radio message from the other board
 bool everHeard = false;
 uint16_t nextSeq;                 // number for the next heart we send
 uint16_t sendingSeq;              // the heart we're trying to deliver
@@ -302,38 +339,163 @@ SendState sendState = SEND_IDLE;
 unsigned long sendStateMs = 0;    // when sendState last changed
 int32_t lastHeartSeq = -1;        // the last heart we received (to ignore repeats)
 
+volatile bool mqttConnected = false;   // we're connected to the server
+volatile bool partnerOnline = false;   // the server says the other board is connected too
+esp_mqtt_client_handle_t mqtt = nullptr;
+char myMsgTopic[64], myStatusTopic[64], partnerMsgTopic[64], partnerStatusTopic[64];
+
 // Runs in the Wi-Fi task, not in loop(): just pass the message on
 void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
   if (len != sizeof(LinkMsg)) return;
-  LinkMsg m;
-  memcpy(&m, data, sizeof m);
-  if (m.magic != LINK_MAGIC) return;
-  xQueueSend(inbox, &m, 0);
+  Inbound in;
+  memcpy(&in.msg, data, sizeof in.msg);
+  if (in.msg.magic != LINK_MAGIC) return;
+  in.via = VIA_RADIO;
+  xQueueSend(inbox, &in, 0);
 }
 
-void sendMsg(uint8_t kind, uint16_t seq) {
+// Radio messages take turns between long-range mode and the ordinary rate
+void sendRadio(uint8_t kind, uint16_t seq) {
+  static bool longRange = true;
+  esp_now_rate_config_t rate = {};
+  rate.phymode = longRange ? WIFI_PHY_MODE_LR : WIFI_PHY_MODE_11B;
+  rate.rate = longRange ? WIFI_PHY_RATE_LORA_250K : WIFI_PHY_RATE_1M_L;
+  esp_now_set_peer_rate_config(BROADCAST_ADDR, &rate);
+  longRange = !longRange;
   LinkMsg m = {LINK_MAGIC, kind, seq};
   esp_now_send(BROADCAST_ADDR, (const uint8_t *)&m, sizeof m);
 }
 
+void sendInternet(uint8_t kind, uint16_t seq) {
+  if (!mqtt || !mqttConnected) return;
+  LinkMsg m = {LINK_MAGIC, kind, seq};
+  // enqueue rather than publish: it never makes loop() wait for the network
+  esp_mqtt_client_enqueue(mqtt, myMsgTopic, (const char *)&m, sizeof m, 1, 0, true);
+}
+
+#if HAVE_INTERNET
+WiFiMulti wifiMulti;
+
+bool topicIs(esp_mqtt_event_handle_t e, const char *topic) {
+  return e->topic_len == (int)strlen(topic) && strncmp(e->topic, topic, e->topic_len) == 0;
+}
+
+// Runs in the MQTT client's own task
+void onMqttEvent(void *, esp_event_base_t, int32_t id, void *data) {
+  esp_mqtt_event_handle_t e = (esp_mqtt_event_handle_t)data;
+  if (id == MQTT_EVENT_CONNECTED) {
+    mqttConnected = true;
+    esp_mqtt_client_subscribe_single(mqtt, partnerMsgTopic, 1);
+    esp_mqtt_client_subscribe_single(mqtt, partnerStatusTopic, 1);
+    esp_mqtt_client_publish(mqtt, myStatusTopic, "online", 0, 1, 1);   // kept by the server for the other board
+    Serial.println("Internet: connected to the server");
+  } else if (id == MQTT_EVENT_DISCONNECTED) {
+    if (mqttConnected) Serial.println("Internet: lost the server");
+    mqttConnected = false;
+    partnerOnline = false;
+  } else if (id == MQTT_EVENT_DATA) {
+    if (topicIs(e, partnerStatusTopic)) {
+      bool online = e->data_len == 6 && memcmp(e->data, "online", 6) == 0;
+      if (online != partnerOnline) Serial.printf("Internet: the other board is %s\n", online ? "online" : "offline");
+      partnerOnline = online;
+    } else if (topicIs(e, partnerMsgTopic) && e->data_len == sizeof(LinkMsg)) {
+      Inbound in;
+      memcpy(&in.msg, e->data, sizeof in.msg);
+      if (in.msg.magic != LINK_MAGIC) return;
+      in.via = VIA_INTERNET;
+      xQueueSend(inbox, &in, 0);
+    }
+  }
+}
+
+// Keeps the board on Wi-Fi, joining the strongest network from secrets.h.
+// It has its own task because looking for networks takes a few seconds.
+void wifiTask(void *) {
+  for (const auto &n : WIFI_NETWORKS) wifiMulti.addAP(n.ssid, n.password);
+  for (;;) {
+    if (WiFi.status() == WL_CONNECTED) {
+      vTaskDelay(pdMS_TO_TICKS(5000));
+      continue;
+    }
+    if (wifiMulti.run(10000) == WL_CONNECTED) {
+      Serial.printf("Wi-Fi: joined %s (channel %d)\n", WiFi.SSID().c_str(), WiFi.channel());
+    } else {
+      // None of our networks is here. Go back to LINK_CHANNEL, where a board
+      // that isn't on Wi-Fi listens, and look again in a minute.
+      esp_wifi_set_channel(LINK_CHANNEL, WIFI_SECOND_CHAN_NONE);
+      Serial.println("Wi-Fi: none of the networks in secrets.h found; trying again in a minute");
+      vTaskDelay(pdMS_TO_TICKS(60000));
+    }
+  }
+}
+
+void internetBegin() {
+  snprintf(myMsgTopic, sizeof myMsgTopic, "heartlink/%lu/%s/msg", (unsigned long)LINK_CODE, MY_NAME);
+  snprintf(myStatusTopic, sizeof myStatusTopic, "heartlink/%lu/%s/status", (unsigned long)LINK_CODE, MY_NAME);
+  snprintf(partnerMsgTopic, sizeof partnerMsgTopic, "heartlink/%lu/%s/msg", (unsigned long)LINK_CODE, PARTNER_NAME);
+  snprintf(partnerStatusTopic, sizeof partnerStatusTopic, "heartlink/%lu/%s/status", (unsigned long)LINK_CODE, PARTNER_NAME);
+  static char clientId[48];
+  snprintf(clientId, sizeof clientId, "heartlink-%s-%lu", MY_NAME, (unsigned long)LINK_CODE);
+
+  esp_mqtt_client_config_t cfg = {};
+  cfg.broker.address.hostname = MQTT_HOST;
+  cfg.broker.address.port = MQTT_PORT;
+  cfg.broker.address.transport = MQTT_TRANSPORT_OVER_SSL;   // encrypted
+  cfg.broker.verification.certificate = MQTT_CA_CERT;
+  // Only a server holding a certificate made by YOUR certificate authority
+  // (MQTT_CA_CERT) is accepted, so the name check can safely be skipped. That
+  // lets a board at home use the server's local address instead of its name.
+  cfg.broker.verification.skip_cert_common_name_check = true;
+  cfg.credentials.client_id = clientId;
+  cfg.credentials.username = MQTT_USER;
+  cfg.credentials.authentication.password = MQTT_PASSWORD;
+  cfg.session.keepalive = 30;
+  // If this board vanishes, the server tells the other board it's offline
+  cfg.session.last_will.topic = myStatusTopic;
+  cfg.session.last_will.msg = "offline";
+  cfg.session.last_will.qos = 1;
+  cfg.session.last_will.retain = 1;
+
+  mqtt = esp_mqtt_client_init(&cfg);
+  if (!mqtt) {
+    Serial.println("Internet: couldn't set up the MQTT client");
+    return;
+  }
+  esp_mqtt_client_register_event(mqtt, MQTT_EVENT_ANY, onMqttEvent, nullptr);
+  esp_mqtt_client_start(mqtt);   // keeps reconnecting by itself whenever Wi-Fi is up
+  xTaskCreatePinnedToCore(wifiTask, "wifi", 6144, nullptr, 1, nullptr, 0);
+}
+#endif
+
 bool linkBegin() {
-  inbox = xQueueCreate(16, sizeof(LinkMsg));
+  inbox = xQueueCreate(16, sizeof(Inbound));
   nextSeq = esp_random();   // random start, so a restarted board's hearts aren't taken as repeats
-  WiFi.mode(WIFI_STA);      // the radio on, but not joining any network
-  WiFi.setSleep(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);     // keep the radio listening all the time
+  // Ordinary Wi-Fi (to join a home router) plus Espressif's long-range mode
+  esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N | WIFI_PROTOCOL_LR);
   esp_wifi_set_channel(LINK_CHANNEL, WIFI_SECOND_CHAN_NONE);
   if (esp_now_init() != ESP_OK) return false;
   esp_now_register_recv_cb(onReceive);
   esp_now_peer_info_t peer = {};
   memcpy(peer.peer_addr, BROADCAST_ADDR, 6);
-  peer.channel = LINK_CHANNEL;
+  peer.channel = 0;   // whichever channel the radio is on: LINK_CHANNEL, or the router's once on Wi-Fi
   peer.ifidx = WIFI_IF_STA;
   peer.encrypt = false;
-  return esp_now_add_peer(&peer) == ESP_OK;
+  if (esp_now_add_peer(&peer) != ESP_OK) return false;
+#if HAVE_INTERNET
+  internetBegin();
+#else
+  Serial.println("No secrets.h: hearts go by direct radio only");
+#endif
+  return true;
 }
 
-bool linkUp(unsigned long now) {
-  return everHeard && now - lastHeardMs < LINK_TIMEOUT_MS;
+// What the top line shows: nearby (radio), online (internet), or neither
+LinkStatus linkStatus(unsigned long now) {
+  if (everHeard && now - lastHeardMs < LINK_TIMEOUT_MS) return LINK_NEARBY;
+  if (mqttConnected && partnerOnline) return LINK_ONLINE;
+  return LINK_NONE;
 }
 
 void sendHeart(unsigned long now) {
@@ -347,19 +509,26 @@ void sendHeart(unsigned long now) {
 // Call every loop(). Returns true when a new heart has just arrived.
 bool linkUpdate(unsigned long now) {
   bool gotHeart = false;
-  LinkMsg m;
-  while (xQueueReceive(inbox, &m, 0)) {
-    lastHeardMs = now;
-    everHeard = true;
+  Inbound in;
+  while (xQueueReceive(inbox, &in, 0)) {
+    const LinkMsg &m = in.msg;
+    if (in.via == VIA_RADIO) {
+      lastHeardMs = now;
+      everHeard = true;
+    }
     if (m.kind == MSG_HEART) {
-      sendMsg(MSG_GOT_IT, m.seq);   // confirm every copy, so the sender stops retrying
+      // confirm every copy, the way it came, so the sender stops retrying
+      if (in.via == VIA_RADIO) sendRadio(MSG_GOT_IT, m.seq);
+      else sendInternet(MSG_GOT_IT, m.seq);
       if (m.seq != lastHeartSeq) {
         lastHeartSeq = m.seq;
         gotHeart = true;
+        Serial.printf("Heart arrived by %s\n", in.via == VIA_RADIO ? "radio" : "internet");
       }
     } else if (m.kind == MSG_GOT_IT && sendState == SEND_PENDING && m.seq == sendingSeq) {
       sendState = SEND_DELIVERED;
       sendStateMs = now;
+      Serial.printf("Delivered (confirmed by %s)\n", in.via == VIA_RADIO ? "radio" : "internet");
     }
   }
 
@@ -368,7 +537,8 @@ bool linkUpdate(unsigned long now) {
       sendState = SEND_FAILED;
       sendStateMs = now;
     } else {
-      sendMsg(MSG_HEART, sendingSeq);
+      sendRadio(MSG_HEART, sendingSeq);
+      if (sendTries % 4 == 0) sendInternet(MSG_HEART, sendingSeq);   // once a second is plenty
       sendTries++;
       lastTryMs = now;
     }
@@ -377,7 +547,7 @@ bool linkUpdate(unsigned long now) {
   static unsigned long lastHello = 0;
   if (now - lastHello >= HELLO_EVERY_MS) {
     lastHello = now;
-    sendMsg(MSG_HELLO, 0);
+    sendRadio(MSG_HELLO, 0);
   }
   return gotHeart;
 }
@@ -710,7 +880,7 @@ void loop() {
 
   View v;
   v.now = now;
-  v.linked = linkUp(now);
+  v.link = linkStatus(now);
   v.beating = everBeat && now - beatStart < BEAT_SHOW_MS;
   unsigned long sinceSend = now - lastSendMs;
   float sentPulse = everSent && sinceSend < TAP_BEAT_MS ? sendBeat(sinceSend) : 0;
