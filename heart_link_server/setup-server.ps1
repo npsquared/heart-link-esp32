@@ -14,6 +14,9 @@
     4. Opens TCP port 8883 in Windows Firewall, and restarts the Mosquitto service.
     5. Writes secrets.h for heart_link_stick and heart_link_amoled, asking you for
        your Wi-Fi networks. Existing secrets.h files are left alone unless you add -Force.
+    6. With -UPnP: asks your router to forward port 8883 to this PC (as Plex does
+       for its own port), and adds a scheduled task that asks again every 30 minutes.
+       Without -UPnP, forward the port in your router's settings yourself.
 
   Running it again keeps the certificate authority and the password, so boards
   that are already set up keep working. -NewCertificateAuthority starts over
@@ -26,7 +29,8 @@ param(
   [Parameter(Mandatory = $true)][string]$HostName,   # your dynamic DNS name, e.g. yourname.duckdns.org
   [int]$Port = 8883,
   [switch]$NewCertificateAuthority,
-  [switch]$Force
+  [switch]$Force,
+  [switch]$UPnP   # ask the router to forward the port, instead of setting it up by hand
 )
 
 $ErrorActionPreference = 'Stop'
@@ -241,7 +245,51 @@ if ($toWrite.Count -eq 0) {
   }
 }
 
+# ---- 6. Router port forward by UPnP (optional) ------------------------------
+$forwarded = $false
+if ($UPnP) {
+  Step 'Router port forward (UPnP)'
+  $worker = Join-Path $DataDir 'upnp-forward.ps1'
+  $upnpResult = Join-Path $DataDir 'upnp-last.txt'
+  Copy-Item (Join-Path $PSScriptRoot 'upnp-forward.ps1') $worker -Force   # the task mustn't depend on this folder
+  Remove-Item $upnpResult -ErrorAction SilentlyContinue
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $worker -Port $Port
+  $result = if (Test-Path $upnpResult) { (Get-Content $upnpResult -Raw).Trim() } else { 'no result' }
+  if ($result -match ' OK ') {
+    Write-Host $result -ForegroundColor Green
+    $forwarded = $true
+
+    # Keep it in place: routers can forget UPnP forwards when they restart
+    $taskName = 'Heart Link UPnP forward'
+    & schtasks /Create /TN $taskName /SC MINUTE /MO 30 /RU SYSTEM /RL HIGHEST /F `
+      /TR "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $worker -Port $Port" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+      Write-Host "Could not create the scheduled task '$taskName'." -ForegroundColor Yellow
+    } else {
+      # Check it also works when Windows runs it in the background
+      Remove-Item $upnpResult -ErrorAction SilentlyContinue
+      & schtasks /Run /TN $taskName | Out-Null
+      for ($i = 0; $i -lt 30 -and -not (Test-Path $upnpResult); $i++) { Start-Sleep -Seconds 2 }
+      $background = if (Test-Path $upnpResult) { (Get-Content $upnpResult -Raw).Trim() } else { 'no result after 60 s' }
+      if ($background -match ' OK ') {
+        Write-Host "The scheduled task '$taskName' checks the forward every 30 minutes."
+      } else {
+        Write-Host "The forward is in place, but the background check didn't work: $background" -ForegroundColor Yellow
+        Write-Host 'If the router forgets the forward (for example after it restarts), run this script again with -UPnP,'
+        Write-Host 'or forward the port in the router''s settings (README step 3).'
+      }
+    }
+  } else {
+    Write-Host "UPnP didn't work: $result" -ForegroundColor Yellow
+    Write-Host 'Forward the port in your router''s settings instead (README step 3).'
+  }
+}
+
 Step 'Done'
 Write-Host "Server: ${HostName}:$Port   user: $User"
-Write-Host 'Next: forward TCP port 8883 on your router to this PC, then upload both sketches.'
+if ($forwarded) {
+  Write-Host 'Next: upload both sketches.'
+} else {
+  Write-Host "Next: forward TCP port $Port on your router to this PC (or run this again with -UPnP), then upload both sketches."
+}
 Write-Host 'See heart_link_server\README.md for the details.'

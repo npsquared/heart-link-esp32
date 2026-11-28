@@ -77,7 +77,28 @@ list.
 
 ## 3. Forward the port on your router
 
-In your router's settings, find **Port forwarding** (sometimes under "NAT", "Virtual server" or "Firewall"),
+Your router blocks connections from the internet unless it's told to pass them on. The board at home doesn't
+need this, but the one at the other home does. There are two ways.
+
+### Option A: let the script ask the router (UPnP), as Plex does
+
+Plex opens its own port by asking the router with UPnP. That's why it's "Fully accessible" without you setting
+anything up. The script can do the same for port 8883: run it again with `-UPnP`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup-server.ps1 -HostName yourname.duckdns.org -UPnP
+```
+
+It should say `OK forwarded to 192.168.x.x:8883`. It also adds a scheduled task, "Heart Link UPnP forward",
+that checks the forward every 30 minutes, because routers can forget UPnP forwards when they restart, and your
+PC's local address can change. Each check's result goes in `C:\ProgramData\HeartLink\upnp-last.txt`.
+
+If it says `no UPnP router found`, check that UPnP is on in the router, and that this PC's network is set to
+**Private** (Settings → Network & internet → your connection). Otherwise, use option B.
+
+### Option B: forward the port in your router's settings
+
+Find **Port forwarding** in your router's settings (sometimes under "NAT", "Virtual server" or "Firewall"),
 and add:
 
 | Setting | Value |
@@ -123,5 +144,6 @@ can hear each other directly.
 - **Starting over:** run `setup-server.ps1` with `-NewCertificateAuthority` to make a new certificate authority
   and password (for example, if a board is lost). It rewrites both `secrets.h`, so then upload both sketches again.
 - **Undo everything:** put back `C:\Program Files\mosquitto\mosquitto.conf.original` as `mosquitto.conf`. Then
-  remove the firewall rule "Heart Link MQTT (TCP 8883)", the scheduled task "Heart Link DuckDNS update", the
-  router's port forward, and `C:\ProgramData\HeartLink`.
+  remove the firewall rule "Heart Link MQTT (TCP 8883)", the scheduled tasks "Heart Link DuckDNS update" and
+  "Heart Link UPnP forward", the router's port forward, and `C:\ProgramData\HeartLink`. To remove a UPnP
+  forward: `(New-Object -ComObject HNetCfg.NATUPnP).StaticPortMappingCollection.Remove(8883, 'TCP')`.
