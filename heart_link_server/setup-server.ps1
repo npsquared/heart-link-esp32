@@ -115,8 +115,22 @@ $mosquittoPasswords = Join-Path $DataDir 'passwords.txt'
 Remove-Item $mosquittoPasswords -ErrorAction SilentlyContinue
 & $passwdExe -c -b $mosquittoPasswords $User $password
 if ($LASTEXITCODE -ne 0) { Fail 'mosquitto_passwd failed' }
+# mosquitto_passwd makes the file readable only by the account that ran it (you),
+# but the service runs as SYSTEM. Give it this folder's permissions instead
+# (Administrators and SYSTEM).
+& icacls $mosquittoPasswords /reset | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "Could not set the permissions of $mosquittoPasswords" }
 
 $aclFile = Join-Path $DataDir 'acl.txt'
+$logFile = Join-Path $DataDir 'mosquitto.log'
+# Mosquitto would create its log readable only by SYSTEM. Making it here first
+# means administrators can read it too.
+if (Test-Path $logFile) {
+  & takeown /f $logFile /a | Out-Null
+  & icacls $logFile /reset | Out-Null
+} else {
+  New-Item -ItemType File -Path $logFile | Out-Null
+}
 Set-Content -Path $aclFile -Encoding Ascii -Value @(
   "user $User",
   'topic readwrite heartlink/#'
@@ -138,7 +152,10 @@ Set-Content -Path $conf -Encoding Ascii -Value @(
   "cafile $caCrt",
   "certfile $serverCrt",
   "keyfile $serverKey",
-  'tls_version tlsv1.2'
+  'tls_version tlsv1.2',
+  '',
+  '# What happens (logins, errors) is logged here',
+  "log_dest file $logFile"
 )
 Write-Host "Wrote $conf"
 
@@ -159,10 +176,9 @@ if (-not $service) {
 }
 Set-Service -Name mosquitto -StartupType Automatic
 
-# The service finds mosquitto.conf through the MOSQUITTO_DIR setting, and quietly
-# stops if it can't see it. The installer sets it for all of Windows, but services
-# only see such settings after a restart of the PC. Giving the service its own copy
-# works straight away.
+# The service finds mosquitto.conf through the MOSQUITTO_DIR setting. The installer
+# sets it for all of Windows, but services only see new settings like that after
+# the PC restarts, so give the service its own copy, which works straight away.
 New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\mosquitto' -Name Environment `
   -PropertyType MultiString -Value "MOSQUITTO_DIR=$MosquittoDir" -Force | Out-Null
 
@@ -170,8 +186,7 @@ Restart-Service -Name mosquitto
 # Give it a few seconds: a service that can't load its config starts, then stops again
 Start-Sleep -Seconds 4
 if ((Get-Service -Name mosquitto).Status -ne 'Running') {
-  Fail ("The Mosquitto service didn't stay running. Look in Event Viewer > Windows Logs > Application, " +
-        "and test the config by hand:  & '$mosquittoExe' -c '$conf' -v")
+  Fail ("The Mosquitto service didn't stay running. Its log says why:  Get-Content '$logFile' -Tail 20")
 }
 if (-not (Test-NetConnection -ComputerName localhost -Port $Port -InformationLevel Quiet -WarningAction SilentlyContinue)) {
   Fail "Mosquitto is running but not listening on port $Port. To see why, stop the service and run:  & '$mosquittoExe' -c '$conf' -v"
