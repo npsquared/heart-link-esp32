@@ -4,7 +4,8 @@
 // press the BOOT button) to send a heart: the heart here beats once and lights
 // up, a ring and little hearts appear where you tapped, and the heart on the
 // stick starts beating. When the stick sends one back (its BOOT button), the
-// speaker plays a short chime, and the heart here beats and the message blinks.
+// speaker plays a little music-box chime, and the heart here beats and the
+// message blinks.
 //
 // The two boards talk to each other directly over ESP-NOW, a radio feature of
 // the ESP32: no Wi-Fi network, router or internet needed. They just have to be
@@ -446,18 +447,25 @@ bool readTouch(int &x, int &y) {
 }
 
 // ---- Chime ----
-// The chime is made on the fly: two bell-like notes, a "ding-ding" rising
-// from C to G. It plays in its own task, so the animation keeps running.
+// A little music-box tune, C-E-G, made on the fly (no sound file needed).
+// It plays in its own task, so the animation keeps running.
 
 const int SAMPLE_RATE = 16000;   // sound samples per second
 
 struct ChimeNote {
   float freq;    // pitch, Hz
   float start;   // seconds from the start of the chime
+  float fade;    // how fast it dies away (bigger = shorter)
+  float gain;    // loudness, relative to the other notes
 };
-const ChimeNote CHIME[] = {{1046.5f, 0.00f},    // C6
-                           {1568.0f, 0.13f}};   // G6
-const float CHIME_SECONDS = 0.9f;
+const ChimeNote CHIME[] = {{1046.5f, 0.00f, 4.5f, 0.9f},    // C6
+                           {1318.5f, 0.14f, 4.5f, 0.9f},    // E6
+                           {1568.0f, 0.28f, 3.0f, 1.0f}};   // G6, rings on a little longer
+const float CHIME_SECONDS = 1.4f;
+const float CHIME_ATTACK  = 0.003f;   // 3 ms fade-in at the start of each note avoids a click
+const float TINK          = 0.25f;    // the brief, bright "tink" (an overtone an octave up)
+const float TINK_FADE     = 22;       // how fast the tink dies away
+const float CHIME_LEVEL   = 0.528f;   // brings the loudest moment to just under full volume
 
 I2SClass i2s;
 TaskHandle_t chimeTask = nullptr;
@@ -468,13 +476,14 @@ float chimeSample(float t) {
   for (const auto &n : CHIME) {
     float nt = t - n.start;
     if (nt < 0) continue;
-    float attack = min(nt / 0.004f, 1.0f);   // a 4 ms fade-in avoids a click
-    float ring = expf(-nt * 7);              // then it dies away like a bell
+    float envelope = min(nt / CHIME_ATTACK, 1.0f) * expf(-nt * n.fade);
     float wave = sinf(2 * PI * n.freq * nt)
-               + 0.35f * expf(-nt * 14) * sinf(2 * PI * n.freq * 2 * nt);   // a brief, brighter overtone
-    sum += attack * ring * wave;
+               + TINK * expf(-nt * TINK_FADE) * sinf(2 * PI * 2 * n.freq * nt);
+    sum += n.gain * envelope * wave;
   }
-  return sum * 0.6f;   // two notes overlap, so this keeps the peak just under full volume
+  // fade out over the last 30 ms, so the end doesn't click
+  float tail = min((CHIME_SECONDS - t) / 0.03f, 1.0f);
+  return sum * CHIME_LEVEL * max(tail, 0.0f);
 }
 
 void writeSilence(int ms) {
