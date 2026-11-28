@@ -32,7 +32,8 @@ $lastResult = Join-Path $dir 'duckdns-last.txt'
 Set-Content -Path $updater -Encoding Ascii -Value @(
   '# Tells DuckDNS this home''s current internet address. Run every 5 minutes by Task Scheduler.',
   '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12',
-  "`$reply = (Invoke-WebRequest -UseBasicParsing -Uri 'https://www.duckdns.org/update?domains=$Domain&token=$Token&ip=').Content",
+  '# DownloadString always gives text (Invoke-WebRequest can hand back raw bytes here)',
+  "`$reply = (New-Object System.Net.WebClient).DownloadString('https://www.duckdns.org/update?domains=$Domain&token=$Token&ip=').Trim()",
   "Set-Content -Path '$lastResult' -Value ((Get-Date -Format s) + ' ' + `$reply)"
 )
 
