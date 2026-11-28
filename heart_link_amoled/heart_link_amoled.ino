@@ -3,8 +3,8 @@
 // Pairs with heart_link_stick on the ESP32-S3-LCD-1.47. Tap the screen (or
 // press the BOOT button) to send a heart: the heart here beats once and lights
 // up, a ring and little hearts appear where you tapped, and the heart on the
-// stick starts beating. When the stick sends one back (its BOOT button), the heart
-// here beats and the message blinks.
+// stick starts beating. When the stick sends one back (its BOOT button), the
+// speaker plays a short chime, and the heart here beats and the message blinks.
 //
 // The two boards talk to each other directly over ESP-NOW, a radio feature of
 // the ESP32: no Wi-Fi network, router or internet needed. They just have to be
@@ -21,6 +21,8 @@
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
+#include <ESP_I2S.h>    // comes with the ESP32 boards package
+#include "es8311.h"     // the audio chip's driver, from Espressif (in this folder)
 
 // ---- SETTINGS ---- (the message that blinks is MESSAGE, at the start of the drawing code)
 const uint32_t LINK_CODE = 4242;            // any number; must match heart_link_stick
@@ -31,6 +33,7 @@ const unsigned long OFF_AFTER_MS = 300000;  // and turn it off after 5 minutes (
 const uint8_t BRIGHT = 200;                 // screen brightness, 0-255
 const uint8_t DIM = 40;
 const int BOARD_VERSION = 0;   // 0 = detect automatically, 1 = original board, 2 = V2 board
+const int CHIME_VOLUME = 70;   // speaker volume for the chime when a heart arrives, 0-100 (0 = silent)
 
 // ---- Pin numbers: how this board is physically wired ----
 #define LCD_SDIO0 4     // the screen uses QSPI: a clock plus 4 data lines
@@ -42,6 +45,16 @@ const int BOARD_VERSION = 0;   // 0 = detect automatically, 1 = original board, 
 #define I2C_SDA   15    // touch, IO expander, power chip, clock and motion sensor share this bus
 #define I2C_SCL   14
 #define BOOT_BTN  0     // the BOOT button: reads LOW while pressed
+
+// Speaker: the ESP32 sends sound over I2S to the ES8311 audio chip, which
+// drives a small amplifier. The amplifier is only switched on during the chime.
+#define I2S_MCLK  16
+#define I2S_BCLK  9
+#define I2S_WS    45
+#define I2S_DOUT  8     // sound data, ESP32 -> audio chip
+#define I2S_DIN   10    // microphone data (not used here)
+#define SPEAKER_AMP 46  // HIGH = amplifier on
+#define AUDIO_ADDR  0x18   // ES8311 audio chip on the I2C bus
 
 #define EXPANDER_ADDR 0x20   // TCA9554 IO expander: holds the screen and touch chip in reset
 #define TOUCH_ADDR_V1 0x38   // FT3168 touch chip (original board)
@@ -432,6 +445,90 @@ bool readTouch(int &x, int &y) {
   return x < SCREEN_W && y < SCREEN_H;
 }
 
+// ---- Chime ----
+// The chime is made on the fly: two bell-like notes, a "ding-ding" rising
+// from C to G. It plays in its own task, so the animation keeps running.
+
+const int SAMPLE_RATE = 16000;   // sound samples per second
+
+struct ChimeNote {
+  float freq;    // pitch, Hz
+  float start;   // seconds from the start of the chime
+};
+const ChimeNote CHIME[] = {{1046.5f, 0.00f},    // C6
+                           {1568.0f, 0.13f}};   // G6
+const float CHIME_SECONDS = 0.9f;
+
+I2SClass i2s;
+TaskHandle_t chimeTask = nullptr;
+
+// One sample of the chime, -1 to 1, `t` seconds in
+float chimeSample(float t) {
+  float sum = 0;
+  for (const auto &n : CHIME) {
+    float nt = t - n.start;
+    if (nt < 0) continue;
+    float attack = min(nt / 0.004f, 1.0f);   // a 4 ms fade-in avoids a click
+    float ring = expf(-nt * 7);              // then it dies away like a bell
+    float wave = sinf(2 * PI * n.freq * nt)
+               + 0.35f * expf(-nt * 14) * sinf(2 * PI * n.freq * 2 * nt);   // a brief, brighter overtone
+    sum += attack * ring * wave;
+  }
+  return sum * 0.6f;   // two notes overlap, so this keeps the peak just under full volume
+}
+
+void writeSilence(int ms) {
+  int16_t frame[2 * 64] = {};
+  for (int i = 0; i < SAMPLE_RATE * ms / 1000; i += 64) i2s.write((uint8_t *)frame, sizeof frame);
+}
+
+void chimeLoop(void *) {
+  int16_t frame[2 * 128];   // left and right, 128 samples at a time
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);   // sleep until a heart arrives
+    digitalWrite(SPEAKER_AMP, HIGH);
+    writeSilence(60);    // let the amplifier wake up
+    int total = SAMPLE_RATE * CHIME_SECONDS;
+    for (int i = 0; i < total; i += 128) {
+      for (int j = 0; j < 128; j++) {
+        int16_t v = chimeSample((i + j) / (float)SAMPLE_RATE) * 32767;
+        frame[2 * j] = frame[2 * j + 1] = v;
+      }
+      i2s.write((uint8_t *)frame, sizeof frame);
+    }
+    writeSilence(100);   // let the last sound play out before switching off
+    digitalWrite(SPEAKER_AMP, LOW);
+  }
+}
+
+// Set up the speaker. Returns false if anything didn't start (then: no chime).
+bool chimeBegin() {
+  pinMode(SPEAKER_AMP, OUTPUT);
+  digitalWrite(SPEAKER_AMP, LOW);
+  if (CHIME_VOLUME <= 0) return false;
+  i2s.setPins(I2S_BCLK, I2S_WS, I2S_DOUT, I2S_DIN, I2S_MCLK);
+  if (!i2s.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO, I2S_STD_SLOT_BOTH)) {
+    return false;
+  }
+  es8311_handle_t codec = es8311_create(0, AUDIO_ADDR);   // 0 = the I2C bus Wire uses
+  if (!codec) return false;
+  const es8311_clock_config_t clock = {
+    .mclk_inverted = false,
+    .sclk_inverted = false,
+    .mclk_from_mclk_pin = true,
+    .mclk_frequency = SAMPLE_RATE * 256,
+    .sample_frequency = SAMPLE_RATE,
+  };
+  if (es8311_init(codec, &clock, ES8311_RESOLUTION_16, ES8311_RESOLUTION_16) != ESP_OK) return false;
+  es8311_voice_volume_set(codec, CHIME_VOLUME, nullptr);
+  // Its own task on core 0, so playing never holds up the screen (core 1)
+  return xTaskCreatePinnedToCore(chimeLoop, "chime", 4096, nullptr, 2, &chimeTask, 0) == pdPASS;
+}
+
+void playChime() {
+  if (chimeTask) xTaskNotifyGive(chimeTask);
+}
+
 // ---- Timing ----
 const unsigned long FRAME_MS = 33;           // ~30 frames per second
 const unsigned long TOUCH_EVERY_MS = 20;     // check the touch chip 50 times a second
@@ -533,6 +630,9 @@ void setup() {
   }
   wake(millis());
 
+  if (chimeBegin()) Serial.println("Speaker ready");
+  else Serial.println(CHIME_VOLUME > 0 ? "Speaker failed to start: no chime" : "Chime turned off");
+
   if (!linkBegin()) Serial.println("ESP-NOW failed to start");
   Serial.printf("Heart Link (AMOLED) ready on channel %d, link code %lu\n",
                 LINK_CHANNEL, (unsigned long)LINK_CODE);
@@ -546,6 +646,7 @@ void loop() {
     beatStart = now;
     everBeat = true;
     wake(now);
+    playChime();
     Serial.printf("Heart received (%d so far)\n", received);
   }
 
