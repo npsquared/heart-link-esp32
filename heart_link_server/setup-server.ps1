@@ -130,7 +130,6 @@ if ((Test-Path $conf) -and -not (Test-Path $confOriginal)) { Copy-Item $conf $co
 Set-Content -Path $conf -Encoding Ascii -Value @(
   '# Heart Link (written by heart_link_server\setup-server.ps1)',
   "# The original config is in mosquitto.conf.original",
-  'per_listener_settings false',
   'allow_anonymous false',
   "password_file $mosquittoPasswords",
   "acl_file $aclFile",
@@ -159,10 +158,23 @@ if (-not $service) {
   $service = Get-Service -Name mosquitto
 }
 Set-Service -Name mosquitto -StartupType Automatic
+
+# The service must be able to read the certificates and password files. Newer
+# Mosquitto installers may run it as a limited account rather than SYSTEM.
+$account = (Get-CimInstance Win32_Service -Filter "Name='mosquitto'").StartName
+if ($account -and $account -ne 'LocalSystem') {
+  if ($account.StartsWith('.\')) { $account = "$env:COMPUTERNAME\" + $account.Substring(2) }
+  & icacls $DataDir /grant "${account}:(OI)(CI)RX" /T | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail "Could not let the Mosquitto service's account ($account) read $DataDir" }
+  Write-Host "Let the Mosquitto service's account ($account) read $DataDir"
+}
+
 Restart-Service -Name mosquitto
-Start-Sleep -Seconds 2
+# Give it a few seconds: a service that can't read its files starts, then stops again
+Start-Sleep -Seconds 4
 if ((Get-Service -Name mosquitto).Status -ne 'Running') {
-  Fail "The Mosquitto service didn't start. To see why, run:  & '$mosquittoExe' -c '$conf' -v"
+  Fail ("The Mosquitto service didn't start (it runs as: $account). Its reason is in Event Viewer > " +
+        "Windows Logs > Application. To test the config by hand, run:  & '$mosquittoExe' -c '$conf' -v")
 }
 if (-not (Test-NetConnection -ComputerName localhost -Port $Port -InformationLevel Quiet -WarningAction SilentlyContinue)) {
   Fail "Mosquitto is running but not listening on port $Port. To see why, stop the service and run:  & '$mosquittoExe' -c '$conf' -v"
