@@ -159,22 +159,19 @@ if (-not $service) {
 }
 Set-Service -Name mosquitto -StartupType Automatic
 
-# The service must be able to read the certificates and password files. Newer
-# Mosquitto installers may run it as a limited account rather than SYSTEM.
-$account = (Get-CimInstance Win32_Service -Filter "Name='mosquitto'").StartName
-if ($account -and $account -ne 'LocalSystem') {
-  if ($account.StartsWith('.\')) { $account = "$env:COMPUTERNAME\" + $account.Substring(2) }
-  & icacls $DataDir /grant "${account}:(OI)(CI)RX" /T | Out-Null
-  if ($LASTEXITCODE -ne 0) { Fail "Could not let the Mosquitto service's account ($account) read $DataDir" }
-  Write-Host "Let the Mosquitto service's account ($account) read $DataDir"
-}
+# The service finds mosquitto.conf through the MOSQUITTO_DIR setting, and quietly
+# stops if it can't see it. The installer sets it for all of Windows, but services
+# only see such settings after a restart of the PC. Giving the service its own copy
+# works straight away.
+New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\mosquitto' -Name Environment `
+  -PropertyType MultiString -Value "MOSQUITTO_DIR=$MosquittoDir" -Force | Out-Null
 
 Restart-Service -Name mosquitto
-# Give it a few seconds: a service that can't read its files starts, then stops again
+# Give it a few seconds: a service that can't load its config starts, then stops again
 Start-Sleep -Seconds 4
 if ((Get-Service -Name mosquitto).Status -ne 'Running') {
-  Fail ("The Mosquitto service didn't start (it runs as: $account). Its reason is in Event Viewer > " +
-        "Windows Logs > Application. To test the config by hand, run:  & '$mosquittoExe' -c '$conf' -v")
+  Fail ("The Mosquitto service didn't stay running. Look in Event Viewer > Windows Logs > Application, " +
+        "and test the config by hand:  & '$mosquittoExe' -c '$conf' -v")
 }
 if (-not (Test-NetConnection -ComputerName localhost -Port $Port -InformationLevel Quiet -WarningAction SilentlyContinue)) {
   Fail "Mosquitto is running but not listening on port $Port. To see why, stop the service and run:  & '$mosquittoExe' -c '$conf' -v"

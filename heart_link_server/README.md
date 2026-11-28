@@ -110,6 +110,7 @@ can hear each other directly.
 |---|---|
 | The board at home never says `Internet: connected`, but the one away does | Some routers can't reach the home's own internet name from inside the home. In that board's `secrets.h`, set `MQTT_HOST` to the PC's local address, e.g. `"192.168.1.20"` |
 | Neither board connects | Check the Mosquitto service is running (`Get-Service mosquitto`), and that the router forwards TCP 8883 to the right PC |
+| The Mosquitto service starts, then stops by itself, with nothing in the logs | It can't find `MOSQUITTO_DIR`, which happens after a fresh install until the PC restarts. `setup-server.ps1` gives the service its own copy, so run it again, or restart the PC |
 | The board away from home can't connect, but the home one can | The port forward or DuckDNS isn't working. Check `C:\ProgramData\HeartLink\duckdns-last.txt` says OK. Some providers block incoming connections (CGNAT); Plex being "Fully accessible" suggests yours doesn't |
 | `Wi-Fi: none of the networks in secrets.h found` | Check the names and passwords in `secrets.h` (they're case-sensitive), and that the network is 2.4 GHz |
 | See what Mosquitto is doing | Stop the service (`Stop-Service mosquitto`), then run `& "C:\Program Files\mosquitto\mosquitto.exe" -c "C:\Program Files\mosquitto\mosquitto.conf" -v` and watch. Press Ctrl+C and `Start-Service mosquitto` when done |
