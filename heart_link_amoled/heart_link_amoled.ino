@@ -34,7 +34,7 @@ const unsigned long OFF_AFTER_MS = 300000;  // and turn it off after 5 minutes (
 const uint8_t BRIGHT = 200;                 // screen brightness, 0-255
 const uint8_t DIM = 40;
 const int BOARD_VERSION = 0;   // 0 = detect automatically, 1 = original board, 2 = V2 board
-const int CHIME_VOLUME = 70;   // speaker volume for the chime when a heart arrives, 0-100 (0 = silent)
+const int CHIME_VOLUME = 60;   // speaker volume for the chime when a heart arrives, 0-100 (0 = silent)
 
 // ---- Pin numbers: how this board is physically wired ----
 #define LCD_SDIO0 4     // the screen uses QSPI: a clock plus 4 data lines
@@ -447,8 +447,8 @@ bool readTouch(int &x, int &y) {
 }
 
 // ---- Chime ----
-// A little music-box tune, C-E-G, made on the fly (no sound file needed).
-// It plays in its own task, so the animation keeps running.
+// A little music-box tune, C-E-G, worked out once at start-up (no sound file
+// needed). It plays in its own task, so the animation keeps running.
 
 const int SAMPLE_RATE = 16000;   // sound samples per second
 
@@ -469,21 +469,41 @@ const float CHIME_LEVEL   = 0.528f;   // brings the loudest moment to just under
 
 I2SClass i2s;
 TaskHandle_t chimeTask = nullptr;
+int16_t *chimeSamples = nullptr;   // the whole chime, ready to play
+int chimeLength = 0;               // in samples
 
-// One sample of the chime, -1 to 1, `t` seconds in
-float chimeSample(float t) {
+// sin() of a position within a wave's cycle (0-1). Keeping the angle small
+// matters: sinf() of a big angle is far slower on the ESP32.
+float wave(double cycles) {
+  return sinf(2 * PI * (float)(cycles - floor(cycles)));
+}
+
+// Sample number i of the chime, -1 to 1
+float chimeSample(int i) {
+  double t = i / (double)SAMPLE_RATE;
   float sum = 0;
   for (const auto &n : CHIME) {
-    float nt = t - n.start;
+    double nt = t - n.start;   // seconds since this note started
     if (nt < 0) continue;
-    float envelope = min(nt / CHIME_ATTACK, 1.0f) * expf(-nt * n.fade);
-    float wave = sinf(2 * PI * n.freq * nt)
-               + TINK * expf(-nt * TINK_FADE) * sinf(2 * PI * 2 * n.freq * nt);
-    sum += n.gain * envelope * wave;
+    float envelope = min((float)nt / CHIME_ATTACK, 1.0f) * expf(-(float)nt * n.fade);
+    double cycles = n.freq * nt;   // how many waves of this note so far
+    float tone = wave(cycles) + TINK * expf(-(float)nt * TINK_FADE) * wave(2 * cycles);
+    sum += n.gain * envelope * tone;
   }
   // fade out over the last 30 ms, so the end doesn't click
-  float tail = min((CHIME_SECONDS - t) / 0.03f, 1.0f);
+  float tail = min((CHIME_SECONDS - (float)t) / 0.03f, 1.0f);
   return sum * CHIME_LEVEL * max(tail, 0.0f);
+}
+
+// Work out the whole chime once, so playing it is just copying samples.
+// (Working it out while playing was too slow, which left tiny gaps that
+// sounded like distortion.)
+bool makeChime() {
+  chimeLength = SAMPLE_RATE * CHIME_SECONDS;
+  chimeSamples = (int16_t *)malloc(chimeLength * sizeof(int16_t));
+  if (!chimeSamples) return false;
+  for (int i = 0; i < chimeLength; i++) chimeSamples[i] = chimeSample(i) * 32767;
+  return true;
 }
 
 void writeSilence(int ms) {
@@ -497,13 +517,10 @@ void chimeLoop(void *) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);   // sleep until a heart arrives
     digitalWrite(SPEAKER_AMP, HIGH);
     writeSilence(60);    // let the amplifier wake up
-    int total = SAMPLE_RATE * CHIME_SECONDS;
-    for (int i = 0; i < total; i += 128) {
-      for (int j = 0; j < 128; j++) {
-        int16_t v = chimeSample((i + j) / (float)SAMPLE_RATE) * 32767;
-        frame[2 * j] = frame[2 * j + 1] = v;
-      }
-      i2s.write((uint8_t *)frame, sizeof frame);
+    for (int i = 0; i < chimeLength; i += 128) {
+      int count = min(128, chimeLength - i);
+      for (int j = 0; j < count; j++) frame[2 * j] = frame[2 * j + 1] = chimeSamples[i + j];
+      i2s.write((uint8_t *)frame, count * 2 * sizeof(int16_t));
     }
     writeSilence(100);   // let the last sound play out before switching off
     digitalWrite(SPEAKER_AMP, LOW);
@@ -515,6 +532,9 @@ bool chimeBegin() {
   pinMode(SPEAKER_AMP, OUTPUT);
   digitalWrite(SPEAKER_AMP, LOW);
   if (CHIME_VOLUME <= 0) return false;
+  unsigned long started = millis();
+  if (!makeChime()) return false;
+  Serial.printf("Chime worked out in %lu ms\n", millis() - started);
   i2s.setPins(I2S_BCLK, I2S_WS, I2S_DOUT, I2S_DIN, I2S_MCLK);
   if (!i2s.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO, I2S_STD_SLOT_BOTH)) {
     return false;
