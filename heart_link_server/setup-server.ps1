@@ -127,14 +127,6 @@ if ($LASTEXITCODE -ne 0) { Fail "Could not set the permissions of $mosquittoPass
 
 $aclFile = Join-Path $DataDir 'acl.txt'
 $logFile = Join-Path $DataDir 'mosquitto.log'
-# Mosquitto would create its log readable only by SYSTEM. Making it here first
-# means administrators can read it too.
-if (Test-Path $logFile) {
-  & takeown /f $logFile /a | Out-Null
-  & icacls $logFile /reset | Out-Null
-} else {
-  New-Item -ItemType File -Path $logFile | Out-Null
-}
 Set-Content -Path $aclFile -Encoding Ascii -Value @(
   "user $User",
   'topic readwrite heartlink/#'
@@ -186,7 +178,19 @@ Set-Service -Name mosquitto -StartupType Automatic
 New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\mosquitto' -Name Environment `
   -PropertyType MultiString -Value "MOSQUITTO_DIR=$MosquittoDir" -Force | Out-Null
 
-Restart-Service -Name mosquitto
+# Start a fresh log while the service is stopped. Mosquitto would create it
+# readable only by SYSTEM; making it here means administrators can read it too.
+# The previous log is kept as mosquitto.old.log.
+Stop-Service -Name mosquitto -ErrorAction SilentlyContinue
+$oldLog = Join-Path $DataDir 'mosquitto.old.log'
+if (Test-Path $logFile) {
+  & takeown /f $logFile /a | Out-Null
+  & icacls $logFile /reset | Out-Null
+  Move-Item -Path $logFile -Destination $oldLog -Force
+}
+New-Item -ItemType File -Path $logFile | Out-Null
+
+Start-Service -Name mosquitto
 # Give it a few seconds: a service that can't load its config starts, then stops again
 Start-Sleep -Seconds 4
 if ((Get-Service -Name mosquitto).Status -ne 'Running') {
