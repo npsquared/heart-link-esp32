@@ -409,23 +409,38 @@ void onMqttEvent(void *, esp_event_base_t, int32_t id, void *data) {
   }
 }
 
-// Keeps the board on Wi-Fi, joining the strongest network from secrets.h.
-// It has its own task because looking for networks takes a few seconds.
+// Keeps the board on Wi-Fi, joining the strongest network from secrets.h, and
+// moving to another one when its network goes away (say, from home Wi-Fi to a
+// phone hotspot). It has its own task because looking for networks takes a few
+// seconds.
 void wifiTask(void *) {
+  // We do all the reconnecting here. Arduino's own automatic reconnect keeps
+  // retrying the network that just went away, and while it does, the board
+  // can't look for the others.
+  WiFi.setAutoReconnect(false);
   for (const auto &n : WIFI_NETWORKS) wifiMulti.addAP(n.ssid, n.password);
+  bool wasConnected = false;
   for (;;) {
     if (WiFi.status() == WL_CONNECTED) {
-      vTaskDelay(pdMS_TO_TICKS(5000));
+      wasConnected = true;
+      vTaskDelay(pdMS_TO_TICKS(3000));
       continue;
     }
+    if (wasConnected) {
+      Serial.println("Wi-Fi: lost the network, looking for another");
+      wasConnected = false;
+    }
+    WiFi.disconnect();   // stop any half-finished attempt, so the scan can run
+    vTaskDelay(pdMS_TO_TICKS(100));
     if (wifiMulti.run(10000) == WL_CONNECTED) {
       Serial.printf("Wi-Fi: joined %s (channel %d)\n", WiFi.SSID().c_str(), WiFi.channel());
+      wasConnected = true;
     } else {
       // None of our networks is here. Go back to LINK_CHANNEL, where a board
-      // that isn't on Wi-Fi listens, and look again in a minute.
+      // that isn't on Wi-Fi listens, and look again in 20 seconds.
       esp_wifi_set_channel(LINK_CHANNEL, WIFI_SECOND_CHAN_NONE);
-      Serial.println("Wi-Fi: none of the networks in secrets.h found; trying again in a minute");
-      vTaskDelay(pdMS_TO_TICKS(60000));
+      Serial.println("Wi-Fi: none of the networks in secrets.h found; looking again in 20 s");
+      vTaskDelay(pdMS_TO_TICKS(20000));
     }
   }
 }
