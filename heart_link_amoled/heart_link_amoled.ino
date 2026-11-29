@@ -322,6 +322,7 @@ struct Inbound {
 const uint32_t LINK_MAGIC = 0x48524C01u ^ LINK_CODE;   // "HRL" + version 1, mixed with LINK_CODE
 const uint8_t  BROADCAST_ADDR[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 const unsigned long HELLO_EVERY_MS  = 1000;
+const unsigned long ANNOUNCE_EVERY_MS = 30000;   // re-tell the server we're online
 const unsigned long LINK_TIMEOUT_MS = 7000;   // not "nearby" if nothing heard for this long
 const unsigned long RETRY_MS        = 250;
 const int           MAX_TRIES       = 12;     // ~3 s of trying before "not delivered"
@@ -548,6 +549,16 @@ bool linkUpdate(unsigned long now) {
   if (now - lastHello >= HELLO_EVERY_MS) {
     lastHello = now;
     sendRadio(MSG_HELLO, 0);
+  }
+
+  // The server keeps the last "online"/"offline" it was told. If a board's old
+  // connection drops (say, leaving home for a phone hotspot), the server may
+  // record "offline" for it after its new connection said "online". Saying
+  // "online" again every 30 s puts that right.
+  static unsigned long lastAnnounce = 0;
+  if (mqtt && mqttConnected && now - lastAnnounce >= ANNOUNCE_EVERY_MS) {
+    lastAnnounce = now;
+    esp_mqtt_client_enqueue(mqtt, myStatusTopic, "online", 6, 1, 1, true);
   }
   return gotHeart;
 }
