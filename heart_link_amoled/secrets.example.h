@@ -7,8 +7,10 @@
 // (when the two boards are near each other).
 
 // Wi-Fi networks this board may join (2.4 GHz only). It picks the strongest one
-// it can see. List both homes' networks on both boards: then, when the boards
-// are together, they're on the same Wi-Fi and can also talk by direct radio.
+// it can see, and moves to another by itself if that one goes away (say, from
+// home Wi-Fi to a phone hotspot). List both homes' networks on both boards:
+// then, when the boards are together, they're on the same Wi-Fi and can also
+// talk by direct radio.
 const WifiNetwork WIFI_NETWORKS[] = {
   {"home-wifi-name", "home-wifi-password"},
   {"other-home-wifi-name", "other-home-wifi-password"},
