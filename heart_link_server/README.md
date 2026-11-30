@@ -18,6 +18,9 @@ is counted once. The top line on each screen shows how they're linked:
 | **online** (blue) | Both are connected to your server, so hearts go over the internet |
 | **searching** (grey) | Neither works right now |
 
+For the full picture (protocol, firmware, security model, failure modes), see the
+[system design](../docs/ARCHITECTURE.md).
+
 ## What you need
 
 - **Git for Windows**, which you already have. It includes `openssl`, which makes the certificates.
