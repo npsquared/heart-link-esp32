@@ -123,6 +123,10 @@ function connect() {
     client.subscribe([DYNSEC + '/response', 'heartlink/v2/+/+/status', 'heartlink/v2/+/+/msg'], { qos: 1 });
     try {
       await bootstrap();
+    } catch (e) {
+      log('Could not give the admin account the right to send test hearts: ' + e.message, 'bad');
+    }
+    try {
       await refresh();
     } catch (e) {
       toast('Could not read groups: ' + e.message, true);
@@ -168,13 +172,17 @@ function onDynsecResponse(payload) {
 
 // Make sure the admin account may publish test hearts. Safe to repeat.
 async function bootstrap() {
-  await dynsec([
-    {
-      command: 'createRole', rolename: ADMIN_ROLE, textname: 'Heart Link admin',
-      acls: [{ acltype: 'publishClientSend', topic: 'heartlink/v2/#', priority: 0, allow: true }],
-    },
-    { command: 'addClientRole', username: state.cfg.adminUser, rolename: ADMIN_ROLE, priority: 0 },
-  ], { allowErrors: ['already', 'exists'] });
+  await dynsec([{
+    command: 'createRole', rolename: ADMIN_ROLE, textname: 'Heart Link admin',
+    acls: [{ acltype: 'publishClientSend', topic: 'heartlink/v2/#', priority: 0, allow: true }],
+  }], { allowErrors: ['already', 'exists'] });
+  // Only add the role if the admin doesn't have it yet: Mosquitto 2.1 answers a
+  // repeated addClientRole with "Internal error" rather than "already exists"
+  const [admin] = await dynsec([{ command: 'getClient', username: state.cfg.adminUser }]);
+  const roles = admin.data?.client?.roles || [];
+  if (!roles.some((r) => r.rolename === ADMIN_ROLE)) {
+    await dynsec([{ command: 'addClientRole', username: state.cfg.adminUser, rolename: ADMIN_ROLE, priority: 0 }]);
+  }
 }
 
 async function refresh() {
