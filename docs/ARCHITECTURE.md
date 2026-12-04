@@ -1,36 +1,71 @@
 # Heart Link: system design
 
-Heart Link is a two-device "thinking of you" messenger. A tap on one board makes a heart beat on the other, with a
-chime, wherever the two boards are. This document describes the whole system end to end: hardware, firmware,
-the wireless protocol, the self-hosted message server, security, and how it behaves when parts fail.
+Heart Link is a "thinking of you" messenger for **groups** of small devices. A tap on one device makes the heart
+beat on every other device in its group, with the sender's name and a chime, wherever the devices are. Groups are
+private to each other, a group can have any number of devices, and groups can be given away as gifts. This
+document describes the whole system end to end: hardware, firmware, the wireless protocol, the self-hosted server,
+the admin panel, security, and how it behaves when parts fail.
 
 | | |
 |---|---|
-| **Devices** | Waveshare ESP32-S3-LCD-1.47 ("stick"), Waveshare ESP32-S3-Touch-AMOLED-1.8 ("AMOLED") |
-| **Firmware** | [`heart_link_stick/`](../heart_link_stick/heart_link_stick.ino), [`heart_link_amoled/`](../heart_link_amoled/heart_link_amoled.ino) (Arduino, arduino-esp32 3.x / ESP-IDF 5.x) |
-| **Server** | Mosquitto 2.x MQTT broker on a home Windows PC, set up by [`heart_link_server/`](../heart_link_server/README.md) |
+| **Devices** | Waveshare ESP32-S3-LCD-1.47 ("stick"), Waveshare ESP32-S3-Touch-AMOLED-1.8 ("AMOLED"), in any mix |
+| **Firmware** | [`heart_link_stick/`](../heart_link_stick/heart_link_stick.ino), [`heart_link_amoled/`](../heart_link_amoled/heart_link_amoled.ino) (Arduino, arduino-esp32 3.x / ESP-IDF 5.x), version 2 |
+| **Server** | Mosquitto 2.x on a home Windows PC with the dynamic-security plugin, set up by [`heart_link_server/`](../heart_link_server/README.md) |
+| **Admin panel** | A browser page on the server PC ([`heart_link_server/admin/`](../heart_link_server/admin/)), served by `admin-panel.ps1` |
 | **Transports** | ESP-NOW (direct radio, long-range mode) **and** MQTT over TLS (internet), used at the same time |
 
 ## 1. Goals and constraints
 
 | Goal | How the design meets it |
 |---|---|
-| Works when the boards are together, with no internet | Direct ESP-NOW broadcast between the boards; no router or server involved |
-| Works when the boards are in different homes | Each board joins its local Wi-Fi and connects to a broker on the home PC |
-| Fastest route always wins, with no switching logic | Every message is sent on **both** routes; the receiver de-duplicates by sequence number |
-| Private: no third-party cloud holds the traffic | Self-hosted Mosquitto; DuckDNS only maps a name to the home IP address |
-| Secure over the internet | TLS 1.2+ with a private certificate authority, password login, topic ACL, no anonymous access |
-| Cheap and simple to run | Two small boards, one free broker, two PowerShell scripts; no accounts other than DuckDNS |
-| Visible "it worked" feedback | Delivery confirmation (GOT_IT) shown as **Delivered** / **Not delivered** |
+| Many groups, private to each other | Each group has its own key (signs every message) and its own broker role (topics `heartlink/v2/<group>/…`); devices can't read or post outside their group |
+| Any number of devices per group | Broadcast on radio, fan-out on MQTT; devices learn about each other from messages and statuses, so adding a device never touches the others |
+| One firmware for every device | Identity (name, group, key, login) is stored in flash by the admin panel, not compiled in |
+| Gift-ready | The admin panel sets a device up over USB; its new owner chooses their Wi-Fi on a setup page from a phone |
+| Works with no internet nearby, and at any distance | Direct ESP-NOW between nearby devices, plus MQTT through the home broker |
+| Fastest route always wins | Every message goes on **both** routes; receivers de-duplicate per sender |
+| Private and self-hosted | Self-hosted Mosquitto; DuckDNS only maps a name to the home IP address |
+| Simple to administer | A browser-based admin panel: groups, devices, live status, test hearts; no command lines after set-up |
 
-## 2. System context
+## 2. Concepts and data model
+
+```mermaid
+erDiagram
+  GROUP ||--|{ DEVICE : "has 2..n"
+  GROUP ||--|| ROLE : "grants"
+  GROUP {
+    string gid "8 hex digits, random"
+    string name "e.g. Sam & Alex"
+    bytes key "32 random bytes: signs every message"
+  }
+  DEVICE {
+    string id "hl + MAC address (12 hex)"
+    string name "up to 15 characters, shown on the others"
+    string board "stick or amoled"
+    string password "24 random characters, its MQTT login"
+  }
+  ROLE {
+    string subscribe "heartlink/v2/gid/#"
+    string publish "heartlink/v2/gid/%u/# (its own topics only)"
+  }
+```
+
+- In the broker (dynamic-security plugin), a group is a dynsec **group** `hl-<gid>` holding a **role**
+  `hl-group-<gid>`; the group's name and key are kept in its text fields. A device is a dynsec **client** whose
+  username is its device id, a member of its group. `%u` in the role means "the client's own username", so a
+  device can only publish as itself.
+- On the device, the same facts are stored in flash (`Preferences`, namespace `heartlink`): name, group id and
+  name, key, server address and port, login, the server's CA certificate, up to 6 Wi-Fi networks, and the message
+  counter.
+
+## 3. System context
 
 ```mermaid
 flowchart LR
-  subgraph HOME_B["Home B, or a phone hotspot"]
+  subgraph HOME_B["Another home, or a phone hotspot"]
     direction TB
-    STICK["Stick<br/>ESP32-S3-LCD-1.47<br/>LCD, RGB LED, BOOT"]
-    RB["Home B router<br/>or phone hotspot"]
+    D2["Device<br/>e.g. a stick"]
+    RB["Router or hotspot"]
   end
 
   subgraph CLOUD["Internet"]
@@ -42,32 +77,27 @@ flowchart LR
   subgraph HOME_A["Home A (server home)"]
     direction TB
     RA["Home A router<br/>port forward TCP 8883"]
-    PC["Windows PC<br/>Mosquitto broker :8883 TLS<br/>DuckDNS updater task"]
-    AMOLED["AMOLED board<br/>ESP32-S3-Touch-AMOLED-1.8<br/>touch, speaker, BOOT"]
+    PC["Windows PC<br/>Mosquitto :8883 TLS (devices)<br/>:8884 websocket (this PC only)"]
+    ADMIN["Admin panel<br/>browser on the PC"]
+    D1["Device<br/>e.g. an AMOLED"]
   end
 
-  STICK == "Wi-Fi" ==> RB
+  D2 == "Wi-Fi" ==> RB
   RB == "MQTT / TLS" ==> NET
   NET == "home A public IP, :8883" ==> RA
   RA == "forward" ==> PC
-  AMOLED == "Wi-Fi, MQTT / TLS" ==> RA
+  D1 == "Wi-Fi, MQTT / TLS" ==> RA
+  ADMIN == "MQTT over websocket" ==> PC
+  ADMIN -. "USB (Web Serial):<br/>device set-up" .-> D1
   PC -. "update the name every 5 min" .-> DDNS
   RB -. "look up the name" .-> DDNS
-  STICK <-. "ESP-NOW broadcast, when in radio range" .-> AMOLED
+  D2 <-. "ESP-NOW broadcast, when in radio range" .-> D1
 ```
 
-Thick arrows are the internet route (MQTT over TLS, client to broker). Dotted arrows are the direct radio link and
-the DuckDNS name updates and lookups.
+Thick arrows are MQTT connections (client to broker). Dotted arrows are the direct radio link, USB set-up, and the
+DuckDNS name updates and lookups. Every group uses the same broker; the broker keeps them apart.
 
-The two routes:
-
-- **Direct radio (ESP-NOW).** Used when the boards are within radio range. It needs no network at all.
-- **Internet (MQTT).** Each board is an MQTT client of the broker on the home-A PC. The board in home A reaches the
-  broker through the router, using the DuckDNS name (NAT loopback) or, if the router can't do that, the PC's local
-  address. The board elsewhere reaches it through home A's public IP address, which the DuckDNS name points to,
-  and the router's port forward.
-
-## 3. Hardware
+## 4. Hardware
 
 ```mermaid
 flowchart TB
@@ -106,143 +136,202 @@ flowchart TB
 The AMOLED sketch detects the board version at start-up by probing the touch controller's I2C address. 0x38 means
 the original board (SH8601 screen); 0x15 means V2 (CO5300 screen, column offset 16). `BOARD_VERSION` overrides this.
 
-## 4. Firmware architecture
+## 5. Firmware architecture
 
-Both sketches share one structure. The **LINK section** (radio, Wi-Fi, MQTT, delivery) is byte-for-byte identical
-in the two `.ino` files and must be kept that way. Everything else is per-board UI.
+Both sketches share three sections that are byte-for-byte identical in the two `.ino` files and must be kept that
+way: **LINK TYPES** (near the top, because the Arduino IDE declares every function before the first function
+definition, and those declarations need the types), **LINK** (settings, USB set-up, signing, peers, radio, MQTT,
+Wi-Fi) and **PORTAL** (the Wi-Fi setup page). Everything else is per-board UI.
 
 ```mermaid
 flowchart TB
   subgraph CORE1["Core 1: Arduino loop(), about 30 fps"]
     direction TB
-    INPUT["Input<br/>AMOLED: touch poll every 20 ms, BOOT<br/>Stick: BOOT (debounced)"]
-    LU["linkUpdate()<br/>drain inbox, de-duplicate,<br/>retries, HELLO, re-announce"]
-    VIEW["Build View<br/>status, beat, flash, ring, sparks, footer"]
-    DRAW["drawView() to PSRAM canvas,<br/>then flush() to the screen"]
-    POWER["Dim / off timers<br/>AMOLED: brightness, pixel shift<br/>Stick: backlight PWM, LED"]
-    INPUT --> LU --> VIEW --> DRAW --> POWER
+    PROV["provisioningPoll()<br/>USB lines from the admin panel"]
+    PORT["portalPoll()<br/>DNS + web server, while set-up is open"]
+    INPUT["Input<br/>AMOLED: touch every 20 ms<br/>both: BOOT short press / 5 s hold"]
+    LU["linkUpdate()<br/>verify, de-duplicate, peers,<br/>retries, HELLO, re-announce"]
+    DRAW["Build View, drawView() to PSRAM canvas,<br/>flush() to the screen"]
+    PROV --> PORT --> LU --> INPUT --> DRAW
   end
 
   subgraph CORE0["Background tasks (core 0; the esp-mqtt task may run on either core)"]
     direction TB
     WIFIDRV["Wi-Fi driver<br/>ESP-NOW receive callback"]
     MQTTTASK["esp-mqtt client task<br/>TLS, auto-reconnect, subscriptions"]
-    CHIME["chimeLoop (prio 2, AMOLED only)<br/>plays a precomputed 1.4 s chime over I2S"]
-    WIFITASK["wifiTask (prio 1)<br/>WiFiMulti: join the strongest known network,<br/>switch networks when one drops"]
+    CHIME["chimeLoop (AMOLED only)<br/>precomputed 1.4 s chime over I2S"]
+    WIFITASK["wifiTask<br/>WiFiMulti over the stored networks"]
   end
 
-  Q[("inbox queue<br/>16 x {LinkMsg, route}")]
-  WIFIDRV -- "VIA_RADIO" --> Q
-  MQTTTASK -- "VIA_INTERNET" --> Q
+  Q[("inbox queue<br/>24 x Event")]
+  WIFIDRV -- "EV_MSG, radio" --> Q
+  MQTTTASK -- "EV_MSG / EV_STATUS, internet" --> Q
   Q --> LU
   LU -- "esp_now_send (broadcast)" --> WIFIDRV
-  LU -- "esp_mqtt_client_enqueue<br/>(never blocks loop)" --> MQTTTASK
-  LU -- "heart arrived:<br/>xTaskNotifyGive" --> CHIME
+  LU -- "esp_mqtt_client_enqueue" --> MQTTTASK
+  LU -- "heart arrived" --> CHIME
 ```
 
 Design choices:
 
-- **Nothing slow runs on the UI core.** Network scans (several seconds), TLS handshakes and audio all run on core 0.
-  Messages reach `loop()` through a FreeRTOS queue, and `loop()` sends with non-blocking calls, so the animation
-  never pauses.
-- **The scene is pure.** `drawView()` takes a `View` struct and draws one frame, with no timing or I/O. Because of
-  that, `tools/preview` can compile the drawing code on a PC and render screenshots without a board.
-- **The audio is precomputed.** The chime (16 kHz, 22,400 samples, about 45 KB) is synthesised once in `setup()`.
-  Synthesising it during playback with large-argument `sinf()` was too slow, and the I2S underruns sounded like
-  distortion.
-- **Full-frame double buffering.** Each frame is drawn into a PSRAM canvas, then sent to the screen in one go: about
-  330 KB per frame on the AMOLED, 110 KB on the stick. This removes flicker.
+- **Nothing slow runs on the UI core.** Network scans, TLS handshakes and audio run in background tasks. Messages
+  reach `loop()` through a FreeRTOS queue; signature checks and all state changes happen in `loop()`, so there's no
+  shared state to lock.
+- **Settings live in flash** (`Preferences`, see section 2), written by `provisioningPoll()` and the setup page; the
+  message counter is also kept there.
+- **Peers are learned, not configured.** A device keeps a table of up to 16 other devices, filled from radio
+  messages (HELLO every second) and from the broker's retained statuses. That's why adding a device to a group
+  needs nothing from the existing devices.
+- **The scene is pure.** `drawView()` takes a `View` struct and draws one frame, with no timing or I/O, so
+  `tools/preview` renders screenshots on a PC.
+- **The audio is precomputed** once in `setup()`: computing it during playback caused I2S underruns.
 
-## 5. Protocol
-
-### 5.1 Message format (both routes)
-
-Every message is the same 7-byte packed struct, sent as an ESP-NOW payload or as an MQTT binary payload:
-
-| Field | Type | Meaning |
-|---|---|---|
-| `magic` | `uint32` | `0x48524C01 ^ LINK_CODE`: "HRL", version 1, mixed with the pair's code. Messages with the wrong magic are dropped. |
-| `kind` | `uint8` | `1` HELLO, `2` HEART, `3` GOT_IT |
-| `seq` | `uint16` | Heart number. Starts at a random value on each boot, so a restarted board's hearts aren't taken as repeats. |
-
-### 5.2 Radio (ESP-NOW)
-
-- **Addressing:** broadcast to `FF:FF:FF:FF:FF:FF`. There's no pairing; boards with the same `LINK_CODE` accept each
-  other.
-- **Long range:** the station runs 802.11 **BGN + LR** (Espressif's long-range mode), so it can still join ordinary
-  routers. Consecutive frames **alternate** between the LR rate (250 kbps) and 1 Mbps, through
-  `esp_now_set_peer_rate_config`, so a frame gets through whichever mode the other board can hear. Espressif rates
-  LR at about 2-2.5x the range of 802.11b.
-- **Channel:** the peer uses channel 0, meaning "the current channel". On Wi-Fi, that's the router's channel; off
-  Wi-Fi, it's `LINK_CHANNEL`. **Both boards must be on the same channel to hear each other**: on the same Wi-Fi, or
-  both off Wi-Fi.
-- **HELLO** every 1 s. A board is "nearby" if it heard any radio message in the last 7 s.
-
-### 5.3 Internet (MQTT)
-
-| Topic | Payload | QoS / retain | Published by |
-|---|---|---|---|
-| `heartlink/<LINK_CODE>/<board>/msg` | `LinkMsg` (7 bytes) | QoS 1 | the board named `<board>` |
-| `heartlink/<LINK_CODE>/<board>/status` | `online` / `offline` | QoS 1, **retained** | the board on connect and every 30 s (`online`); the broker, as the last will (`offline`) |
-
-- `<board>` is `stick` or `amoled` (`MY_NAME` / `PARTNER_NAME`). Each board subscribes to the **other** board's
-  `msg` and `status` topics.
-- **Client id:** `heartlink-<board>-<LINK_CODE>`. Keepalive 30 s, so the broker publishes the last will about 45 s
-  after a board vanishes. Clean session: no offline queueing.
-- **The 30-second re-announcement** fixes a retained `offline` that can be left behind when a board's old
-  connection drops after its new one has said `online`, for example when leaving home Wi-Fi for a hotspot.
-
-### 5.4 Delivering a heart
+## 6. Setting up a device
 
 ```mermaid
 sequenceDiagram
   autonumber
-  actor U as Person (tap / BOOT)
-  participant A as Sender board
-  participant R as Radio (ESP-NOW)
-  participant M as Mosquitto
-  participant B as Receiver board
+  actor A as You (admin)
+  participant P as Admin panel (browser)
+  participant M as Mosquitto (dynamic security)
+  participant D as Device (over USB)
 
-  U->>A: tap or press
-  Note over A: sendHeart(): seq = nextSeq++<br/>feedback: beat, flash, ring, sparks
-  par Radio, every 250 ms (alternating LR / 1 Mbps)
-    A->>R: HEART(seq)
-    R-->>B: HEART(seq), if in range
-  and Internet, at 0 s, 1 s and 2 s
-    A->>M: publish heartlink/…/<sender>/msg HEART(seq)
-    M-->>B: HEART(seq)
-  end
-  Note over B: first copy wins: beat for 6 s, blink message,<br/>chime (AMOLED), LED (stick)<br/>later copies: same seq, ignored
-  B-->>A: GOT_IT(seq), back on the route each copy came by
-  Note over A: first GOT_IT: "Delivered"<br/>no GOT_IT after 12 tries (3 s): "Not delivered"
+  A->>P: Add device, choose USB port
+  P->>D: HL HELLO (Web Serial, 115200 baud)
+  D-->>P: HL DEVICE {id, board, fw, name, group, wifiCount}
+  A->>P: name it, optionally preload Wi-Fi
+  P->>M: deleteClient(id) if it existed, then createClient(id, random password, group)
+  P->>D: HL CONFIG base64({name, group, key, host, port, user=id, pass, ca, wifi?})
+  Note over D: checks it (v2, its own id, key and group format, certificate)<br/>saves to flash, keeps its Wi-Fi if none was sent
+  D-->>P: HL OK, then restarts
+  D->>M: connects with its own login, publishes its status (retained)
+  M-->>P: status "online": the panel shows it
 ```
 
-Properties:
+The device answers only lines starting with `HL `; its normal log output carries on alongside. Settings meant for
+another device (a different id) are refused. `HL FORGET` erases a device's settings (but never its message counter).
 
-- **At-least-once sending, exactly-once display.** Retries plus two routes make loss unlikely. The `seq` check
-  (`lastHeartSeq`) makes duplicates harmless. Every copy is still confirmed, so the sender stops quickly.
-- **No route switching.** Nearby, the radio copy arrives in milliseconds and wins. Far apart, the radio copies are
-  lost and the internet copy wins. Coming back into range needs no state change.
+### Wi-Fi for a gifted device
 
-### 5.5 Link status (top line)
+```mermaid
+sequenceDiagram
+  autonumber
+  actor O as New owner
+  participant D as Device
+  participant Ph as Phone
+
+  Note over D: set up, but knows no Wi-Fi (or BOOT held 5 s)
+  D->>D: start Wi-Fi network HeartLink-XXXX,<br/>password shown on its screen
+  O->>Ph: join HeartLink-XXXX
+  Ph->>D: any web address (captive portal: DNS answers everything)
+  D-->>Ph: setup page: networks nearby, name + password form
+  O->>Ph: choose home Wi-Fi, enter its password
+  Ph->>D: POST /save
+  D->>D: store it first in the Wi-Fi list, restart
+  D->>D: join home Wi-Fi, connect to the server
+```
+
+The setup network's password is 8 digits derived from the device id, shown only on the device's own screen. The page
+closes after 10 minutes. It never shows saved passwords.
+
+## 7. Protocol (version 2)
+
+### 7.1 Message format (both routes)
+
+Every message is the same 50-byte packed struct (`LinkMsg` in the sketches, `protocol.js` in the panel), sent as an
+ESP-NOW payload or an MQTT binary payload. Integers are little-endian.
+
+| Offset | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 2 | `magic` | `'H' '2'` |
+| 2 | 1 | `kind` | `1` HELLO, `2` HEART, `3` GOT_IT |
+| 3 | 1 | `flags` | 0 |
+| 4 | 4 | `group` | group id |
+| 8 | 6 | `from` | sender's MAC address (the admin panel's test hearts use `02:00:00:00:00:00`) |
+| 14 | 6 | `to` | GOT_IT: the heart's sender; otherwise zeros |
+| 20 | 4 | `counter` | the sender's message counter, always increasing |
+| 24 | 2 | `seq` | HEART: the heart's number; GOT_IT: the number being confirmed |
+| 26 | 16 | `name` | sender's name, ASCII, zero-padded |
+| 42 | 8 | `tag` | first 8 bytes of HMAC-SHA256(group key, bytes 0-41) |
+
+A receiver drops a message unless the group matches, the tag verifies with the group's key, it isn't its own, and
+the counter is new for that sender. "New" is checked with a 64-message sliding window (highest counter seen plus a
+bitmap), so messages arriving slightly out of order across the two routes are still accepted, but a replayed one
+isn't. Each transmission gets a fresh counter. The counter survives restarts: blocks of 4,096 are reserved in flash
+ahead of use.
+
+### 7.2 Radio (ESP-NOW)
+
+- **Addressing:** broadcast to `FF:FF:FF:FF:FF:FF`; group membership is decided by the key, not by pairing.
+- **Long range:** the station runs 802.11 **BGN + LR** (Espressif's long-range mode), so it can still join ordinary
+  routers. Consecutive frames **alternate** between the LR rate (250 kbps) and 1 Mbps, so a frame gets through
+  whichever mode the receiver can hear. Espressif rates LR at about 2-2.5x the range of 802.11b.
+- **Channel:** on Wi-Fi, the router's channel; off Wi-Fi, `LINK_CHANNEL`. Devices must share a channel to hear each
+  other.
+- **HELLO** every second. A device is "nearby" if any radio message from it arrived in the last 7 s.
+
+### 7.3 Internet (MQTT)
+
+| Topic | Payload | QoS / retain | Published by |
+|---|---|---|---|
+| `heartlink/v2/<gid>/<device>/msg` | `LinkMsg` (50 bytes) | QoS 1 | the device `<device>` (`admin` for test hearts) |
+| `heartlink/v2/<gid>/<device>/status` | `{"online":true,"name":…,"board":…,"fw":…}` | QoS 1, **retained** | the device on connect and every 30 s; the broker, as the last will (`"online":false`) |
+
+Each device subscribes to `heartlink/v2/<gid>/+/msg` and `…/+/status`. Its client id and username are its device
+id. Keepalive 30 s, clean session. The admin panel subscribes to `heartlink/v2/+/+/…` to show everything.
+
+### 7.4 Delivering a heart to the group
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor U as Person
+  participant A as Sender
+  participant R as Radio
+  participant M as Mosquitto
+  participant B as Device B (nearby)
+  participant C as Device C (far away)
+
+  U->>A: tap / short BOOT press
+  Note over A: sendHeart(): seq = nextSeq++<br/>expected = devices reachable now (B and C)
+  par Radio, every 250 ms
+    A->>R: HEART(seq), signed
+    R-->>B: HEART(seq)
+  and Internet, at 0 s, 1 s, 2 s
+    A->>M: heartlink/v2/gid/A/msg HEART(seq)
+    M-->>B: HEART(seq)
+    M-->>C: HEART(seq)
+  end
+  Note over B,C: first copy wins: beat, "from A", chime / LED<br/>later copies (same sender + seq) ignored
+  B-->>A: GOT_IT(seq, to=A) by radio
+  C-->>M: GOT_IT(seq, to=A)
+  M-->>A: GOT_IT(seq, to=A)
+  Note over A: all expected confirmed: "All 2 got it"<br/>after 12 tries (3 s): "1 of 2 got it" or "Not delivered"
+```
+
+- **At-least-once sending, exactly-once display**, per sender: duplicates are recognised by (sender, `seq`).
+- **No route switching.** Nearby, the radio copy arrives first; far away, the internet copy does.
+
+### 7.5 Link status (top line)
 
 ```mermaid
 stateDiagram-v2
   [*] --> Searching
-  Searching --> Nearby: radio message heard
-  Searching --> Online: connected to broker AND partner status "online"
-  Online --> Nearby: radio message heard
-  Nearby --> Online: no radio for 7 s, broker and partner online
-  Nearby --> Searching: no radio for 7 s, internet route down
-  Online --> Searching: broker lost, or partner "offline"
+  Searching --> Nearby: a peer heard by radio
+  Searching --> Online: on the broker AND a peer's status is online
+  Online --> Nearby: a peer heard by radio
+  Nearby --> Online: no radio for 7 s, a peer still online
+  Nearby --> Searching: no radio for 7 s, no peer online
+  Online --> Searching: broker lost, or every peer offline
   Nearby: Nearby (green)
   Online: Online (blue)
   Searching: Searching (grey)
 ```
 
-The status is **display only**. Hearts are always sent on both routes, whatever it shows.
+With one other device the line names it ("Sam nearby"); with more, it counts ("2 of 3 online"). It's display only:
+hearts always go on both routes.
 
-### 5.6 Wi-Fi management
+### 7.6 Wi-Fi management
 
 ```mermaid
 stateDiagram-v2
@@ -255,98 +344,102 @@ stateDiagram-v2
   NoNetwork: No known network
 ```
 
-- **Scan:** `WiFi.disconnect()` stops any half-finished attempt. Then `WiFiMulti` scans and joins the strongest network
-  listed in `WIFI_NETWORKS`.
-- **Connected:** the connection is checked every 3 s.
-- **No known network:** the radio goes back to `LINK_CHANNEL`, so a board that isn't on Wi-Fi can still hear it, and
-  the board scans again after 20 s.
+`WiFiMulti` joins the strongest stored network. Arduino's built-in auto-reconnect is **off**: it only retries the
+network that disappeared and keeps the driver too busy to scan, so a device couldn't move from home Wi-Fi to a
+hotspot without a restart. While the setup page is open, the Wi-Fi task pauses.
 
-Arduino's built-in auto-reconnect is **turned off**. It retries only the network that disappeared, and keeps the
-driver too busy to scan for others, so a board couldn't move from home Wi-Fi to a hotspot without a restart.
-
-## 6. Server (Windows)
+## 8. Server and admin panel (Windows)
 
 ```mermaid
 flowchart LR
   subgraph SCRIPTS["heart_link_server/ (run as Administrator)"]
     direction TB
     SETUP["setup-server.ps1"]
+    LAUNCH["admin-panel.ps1"]
     DUCK["duckdns-updater.ps1"]
   end
 
-  subgraph PC["Windows PC, always running"]
+  subgraph PC["Windows PC"]
     direction TB
-    SVC["Mosquitto service (LocalSystem)<br/>listener 8883, TLS 1.2+<br/>allow_anonymous false"]
-    FW["Firewall rule<br/>inbound TCP 8883"]
-    T1["Task: Heart Link DuckDNS update<br/>every 5 min"]
-    T2["Task: Heart Link UPnP forward<br/>every 30 min (optional)"]
+    SVC["Mosquitto service<br/>:8883 TLS 1.2+ (devices)<br/>:8884 websocket, 127.0.0.1 (panel)<br/>dynamic-security plugin"]
+    WEB["http://localhost:8899<br/>serves admin/, one-time token"]
+    BROWSER["Admin panel in Edge / Chrome"]
+    T1["Task: DuckDNS update, 5 min"]
   end
 
-  subgraph DATA["C:\ProgramData\HeartLink<br/>Administrators + SYSTEM only"]
+  subgraph DATA["C:\ProgramData\HeartLink (Administrators + SYSTEM)"]
     direction TB
-    CA["ca.key / ca.crt<br/>private CA, 20 years"]
-    SRV["server.key / server.crt<br/>10 years"]
-    PW["passwords.txt (hashed)<br/>board-password.txt"]
-    ACL["acl.txt<br/>heartlink may use heartlink/#"]
-    LOG["mosquitto.log"]
+    CA["ca.key / ca.crt, server.key / server.crt"]
+    DYN["dynamic-security.json<br/>groups, devices, roles, hashed passwords"]
+    ADM["dynsec-admin-password.txt<br/>server.json, mosquitto.log"]
   end
 
-  SECRETS["secrets.h, both sketches<br/>Wi-Fi list, host, password, CA cert"]
-
-  SETUP -- "certificates, password, ACL" --> DATA
+  SETUP -- "certificates, config, admin password" --> DATA
   SETUP -- "config, start" --> SVC
-  SETUP --> FW
-  SETUP -. "with -UPnP" .-> T2
-  SETUP -- "writes" --> SECRETS
   DUCK -- "creates" --> T1
-  SVC -- "reads, logs" --> DATA
+  LAUNCH -- "starts" --> WEB
+  WEB -- "page + config.json" --> BROWSER
+  BROWSER -- "dynsec commands, live topics" --> SVC
+  SVC -- "reads / saves" --> DATA
 ```
 
-- **`setup-server.ps1`** is idempotent. It keeps the CA and the board password on re-runs, so boards that are
-  already set up keep working. `-NewCertificateAuthority` rotates both.
-- **Lessons from deployment** (all handled by the script now):
-  - `mosquitto_passwd` on Windows creates the password file readable only by the user who ran it. The service runs
-    as SYSTEM, so it couldn't read it, and stopped silently. Fix: `icacls /reset` after creating the file.
-  - Mosquitto also creates its log SYSTEM-only. The script pre-creates the log so administrators can read it.
-  - The service finds `mosquitto.conf` through `MOSQUITTO_DIR`. After a fresh install, services don't see that
-    machine-wide variable until a reboot, so the script also sets it on the service itself.
-  - If the PC runs a VPN client, the DuckDNS update must **not** go through the VPN. DuckDNS records the address the
-    request comes from.
+- **No extra software.** Mosquitto 2.1's built-in websockets don't serve files, so `admin-panel.ps1` serves the
+  panel's static files with .NET's `HttpListener` on `localhost` (a secure context, which Web Serial needs). All
+  logic runs in the page, which talks to Mosquitto directly; the MQTT client (mqtt.js 5.10.4, MIT) is vendored.
+- **The panel gets the admin password** from `config.json`, served only with a random token that is in the URL the
+  launcher opens. Other programs on the PC can't fetch it without the token.
+- **The broker is the database.** Groups, devices and passwords live in the dynamic-security plugin; the panel
+  manages them with JSON commands on `$CONTROL/dynamic-security/v1`. On first start, the plugin creates its file with
+  an `admin` account from `dynsec-admin-password.txt`. On connect, the panel adds a `heartlink-admin` role so the
+  admin may publish test hearts.
+- **Lessons from deployment** (handled by `setup-server.ps1`):
+  - Mosquitto on Windows creates files readable only by the account that made them (`mosquitto_fopen` with
+    `restrict_read`). The service runs as SYSTEM, so files the script makes must inherit the folder's permissions,
+    and the log is pre-created so administrators can read it.
+  - Services only see new machine-wide environment variables after a reboot, so the service gets its own
+    `MOSQUITTO_DIR`.
+  - If the PC runs a VPN client, the DuckDNS update must not go through the VPN.
 
-## 7. Security model
+## 9. Security model
 
 | Asset / threat | Control |
 |---|---|
-| Eavesdropping on the internet route | TLS 1.2+ on port 8883 only; there's no plaintext listener |
-| A fake server | Boards trust only the private CA (`MQTT_CA_CERT`). The common-name check is skipped on purpose, so a home board can use the PC's LAN IP. That's safe only because no other certificate is signed by this CA, so `ca.key` must stay private. |
-| Strangers using the broker | `allow_anonymous false`, a 24-character random password, and an ACL limiting the user to `heartlink/#` |
-| Secrets in git | `secrets.h` is git-ignored; certificates and keys live in `C:\ProgramData\HeartLink` (admin-only ACL) |
-| Spoofed radio hearts nearby | **Not protected.** ESP-NOW broadcasts are unencrypted, and `LINK_CODE` is a filter, not a secret. Someone within radio range who knows the code could send hearts. That's acceptable for this use. |
-| Exposure of the home PC | One TCP port, forwarded only to Mosquitto. Keep Mosquitto up to date. |
+| Another group reading or sending hearts | Broker role per group: subscribe `heartlink/v2/<gid>/#`, publish `heartlink/v2/<gid>/%u/#` only. Every message is also signed with the group's key and checked by every receiver. Tested: a device's posts into another group, or as another device, are dropped |
+| Spoofed or replayed radio hearts nearby | HMAC-SHA256 tag (truncated to 64 bits) with the group key, and a per-sender counter with a 64-message replay window |
+| A stolen or lost device | Remove it in the panel: its login is deleted and it's disconnected. It still holds the group key, so within radio range it could still sign hearts for that group; for full revocation, make a new group (new key) and add the remaining devices |
+| Eavesdropping on the internet route | TLS 1.2+ on port 8883 only |
+| A fake server | Devices trust only the private CA. The common-name check is skipped on purpose (a home device may use the PC's local address), which is safe only while `ca.key` stays private |
+| Strangers using the broker | `allow_anonymous false`; per-device 24-character random passwords; default dynsec access denies everything not granted |
+| The admin interface | Websocket listener bound to 127.0.0.1; admin password in an admin-only folder; the panel page gets it only through a one-time token |
+| Secrets in git | Nothing personal is in the repo or the sketches; device settings live in device flash, server secrets in `C:\ProgramData\HeartLink` |
+| The setup page | WPA2 network with a per-device 8-digit password shown only on the device's screen; open for 10 minutes at a time |
 
-## 8. Failure modes
+## 10. Failure modes
 
-| Failure | What the user sees | Behaviour / recovery |
+| Failure | What people see | Behaviour / recovery |
 |---|---|---|
-| Boards out of radio range | Blue **online** | Hearts go through the broker |
-| Home-A PC off, or broker down | **Searching** when apart; **nearby** still works together | esp-mqtt reconnects about every 10 s once the broker is back |
-| Board's Wi-Fi drops | Briefly grey, then blue again | `wifiTask` rescans and joins another known network within about 10-30 s |
-| No known Wi-Fi in range | Grey; radio still works on `LINK_CHANNEL` | Rescans every 20 s |
+| Devices out of radio range | Blue **online** | Hearts go through the broker |
+| Server PC off, or broker down | **Searching** when apart; **nearby** still works together | esp-mqtt reconnects about every 10 s once the broker is back |
+| A device's Wi-Fi drops | Briefly grey, then blue again | `wifiTask` rescans and joins another stored network within about 10-30 s |
+| No stored Wi-Fi in range | Grey; radio still works on `LINK_CHANNEL` | Rescans every 20 s; hold BOOT 5 s to add a network |
 | Home IP address changes | Internet route fails until DuckDNS catches up | The updater refreshes the name every 5 min |
-| Partner board loses power | Partner shown offline about 45 s later | The broker publishes the last will (`offline`, retained) |
-| Stale retained `offline` | Grey, although both boards are connected | Corrected by the 30 s re-announcement |
-| Heart not confirmed in 3 s | **Not delivered** / **Didn't arrive** | The user can tap again; there's no offline queue |
-| Router can't do NAT loopback | The home board never connects | Set its `MQTT_HOST` to the PC's LAN IP |
+| A device loses power | Shown offline about 45 s later | The broker publishes its last will |
+| Some group members unreachable | **2 of 3 got it** | Partial delivery is reported; no offline queue |
+| Nobody confirms within 3 s | **Not delivered** | Tap again |
+| Router can't do NAT loopback | A home device never connects | Add it again with the PC's local address under "Server address" |
+| Device set up for the wrong group | It joins the wrong group | Add it to the right group: it's moved |
 
-## 9. Known limitations and future work
+## 11. Known limitations and future work
 
-- **No store-and-forward.** A heart sent while the partner is offline is lost. A persistent session
-  (`disable_clean_session`) plus a "you missed N hearts" screen would fix that.
-- **The direct radio needs a shared channel.** Boards on different Wi-Fi networks can't hear each other's radio
-  (the internet route still works). Listing both homes' networks on both boards avoids this in practice.
-- **Single home-hosted broker.** Its availability is the PC's. A small always-on device, such as a Raspberry Pi,
-  could take this over with the same config.
-- **No radio authentication.** ESP-NOW encryption with per-pair keys, or an HMAC over `LinkMsg`, would stop local
-  spoofing.
-- **Untested at the firmware build level in CI.** Drawing code is checked with `tools/preview`. A CI job running
-  `arduino-cli compile` for both sketches would catch API breakage on core updates.
+- **No store-and-forward.** A heart sent while a device is offline is lost. A persistent session plus a "you missed
+  N hearts" screen would fix that.
+- **Group-key revocation.** Removing a device revokes its server login, but not its knowledge of the group key.
+  Key rotation would need every remaining device to be set up again; a panel action for that is possible.
+- **Shared radio channel.** Devices on different Wi-Fi networks can't hear each other's radio (the internet route
+  still works).
+- **Single home-hosted broker.** Its availability is the PC's. A small always-on device could take it over with the
+  same config and dynamic-security file.
+- **Renaming a device** means adding it again (its name is stored on the device and carried in its messages).
+- **Firmware builds aren't in CI.** The drawing code is checked with `tools/preview`, and the link code was tested on
+  a PC against a fake runtime. A CI job running `arduino-cli compile` for both sketches would catch core updates
+  breaking them.
