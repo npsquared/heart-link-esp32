@@ -525,7 +525,11 @@ async function wizardConnect() {
     $('#devName').focus();
   } catch (e) {
     if (e.name === 'NotFoundError') return; // the person closed the port chooser
-    $('#connectStatus').textContent = 'Could not connect: ' + e.message;
+    // Windows lets only one program use a serial port at a time
+    $('#connectStatus').textContent = e.name === 'NetworkError'
+      ? 'The port is in use by another program. Close the Arduino IDE completely (not just its Serial Monitor) ' +
+        'and any other tab showing this panel, then try again.'
+      : 'Could not connect: ' + e.message;
   }
 }
 

@@ -132,7 +132,7 @@ Edge or Chrome.
 | To... | Do this |
 |---|---|
 | Make a new group | **New group**, give it a name (e.g. "Sam & Alex"). It gets its own secret key. |
-| Add a device | Upload the sketch to the device first (see the main README). Plug it into this PC with a USB cable, close the Arduino IDE's Serial Monitor, then **Add device** on the group, **Choose USB port**, give it a name (up to 15 letters, shown on the others), and **Set up device**. For your own devices, you can preload your Wi-Fi networks under "Wi-Fi networks to preload". |
+| Add a device | Upload the sketch to the device first (see the main README). Plug it into this PC with a USB cable, close the Arduino IDE, then **Add device** on the group, **Choose USB port**, give it a name (up to 15 letters, shown on the others), and **Set up device**. For your own devices, you can preload your Wi-Fi networks under "Wi-Fi networks to preload". |
 | Move a device to another group | Add it to the other group, the same way. It leaves its old group. |
 | Check a group | Each device shows Online, Offline (with when it was last seen) or Not connected yet. |
 | Test a group | **Send test heart**: every device in the group beats and shows "from Admin". The activity list shows who confirmed it. |
@@ -179,7 +179,8 @@ The old `secrets.h` files in the sketch folders aren't used any more; you can de
 | Symptom | Fix |
 |---|---|
 | The panel says "Not connected to the broker" | Check the Mosquitto service is running (`Get-Service mosquitto`), and that setup-server.ps1 finished without errors |
-| "Choose USB port" shows no device, or "the device did not answer" | Close the Arduino IDE's Serial Monitor (only one program can use the port), use a data USB cable, and check the device runs the version 2 sketch |
+| "The port is in use by another program" or "Failed to open serial port" | Close the Arduino IDE completely (not just its Serial Monitor) and any other tab showing the panel: only one program can use the port at a time |
+| "Choose USB port" shows no device, or "the device did not answer" | Use a data USB cable, pick the port called "USB JTAG/serial debug unit", and check the device runs the version 2 sketch |
 | A device at home never comes online, but devices elsewhere do | Some routers can't reach the home's own internet name from inside the home. Add that device again, and under **Server address (advanced)** enter this PC's local address (e.g. `192.168.1.20`) |
 | A device elsewhere can't connect, but home ones can | The port forward or DuckDNS isn't working. Check `C:\ProgramData\HeartLink\duckdns-last.txt` says OK, and check the port from outside (step 3) |
 | The device's Serial Monitor says `Wi-Fi: none of my networks found` | Hold BOOT for 5 seconds and choose the Wi-Fi again on the setup page (2.4 GHz networks only) |
