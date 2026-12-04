@@ -1,22 +1,25 @@
-// Heart Link, touch-screen side (ESP32-S3-Touch-AMOLED-1.8).
+// Heart Link, touch-screen device (ESP32-S3-Touch-AMOLED-1.8).
 //
-// Pairs with heart_link_stick on the ESP32-S3-LCD-1.47. Tap the screen (or
-// press the BOOT button) to send a heart: the heart here beats once and lights
-// up, a ring and little hearts appear where you tapped, and the heart on the
-// stick starts beating. When the stick sends one back (its BOOT button), the
-// speaker plays a little music-box chime, and the heart here beats and the
-// message blinks.
+// One device in a Heart Link group: two or more devices (sticks and AMOLED
+// boards, in any mix) that send hearts to each other, and only to each other.
+// Tap the screen (or press BOOT briefly) to send a heart to everyone in the
+// group: the heart here beats once and lights up, and a ring and little hearts
+// appear where you tapped. When someone sends one, the speaker plays a little
+// music-box chime, the heart beats and the message blinks with their name.
+// Holding BOOT for 5 seconds opens the Wi-Fi setup page.
 //
-// Near each other, the boards talk directly by radio (ESP-NOW, with Espressif's
-// long-range mode): no router or internet needed. Far apart, for example in two
-// homes, they go through your own message server over the internet: see
-// heart_link_server/README.md, which also makes this sketch's secrets.h.
+// Nearby devices talk directly by radio (ESP-NOW, with Espressif's long-range
+// mode): no router or internet needed. Far apart, for example in two homes,
+// they go through your own message server over the internet.
+//
+// Set it up with the admin panel (heart_link_server/admin-panel.ps1): it gives
+// the device its name, its group and its server login over USB. Nothing
+// personal is compiled into the sketch, so the same sketch works for every
+// AMOLED board.
 //
 // Works on both versions of this board (original: SH8601 screen + FT3168
 // touch; V2: CO5300 screen + CST820 touch). It works out which one it's on by
 // itself; see BOARD_VERSION if that ever goes wrong.
-//
-// Both sketches must use the same LINK_CODE and LINK_CHANNEL (SETTINGS below).
 
 #include <Arduino_GFX_Library.h>
 #include <Wire.h>
@@ -25,14 +28,19 @@
 #include <esp_wifi.h>
 #include <WiFiMulti.h>
 #include "mqtt_client.h"   // the MQTT client built into the ESP32 boards package
+#include <Preferences.h>   // settings kept in flash
+#include <WebServer.h>     // the Wi-Fi setup page
+#include <DNSServer.h>
+#include <ArduinoJson.h>   // Library Manager: "ArduinoJson" by Benoit Blanchon (v7)
+#include "mbedtls/md.h"    // HMAC-SHA256, for signing messages
+#include "mbedtls/base64.h"
+#include "esp_mac.h"
 #include <ESP_I2S.h>    // comes with the ESP32 boards package
 #include "es8311.h"     // the audio chip's driver, from Espressif (in this folder)
 
 // ---- SETTINGS ---- (the message that blinks is MESSAGE, at the start of the drawing code)
-const uint32_t LINK_CODE = 4242;            // any number; must match heart_link_stick
-const uint8_t  LINK_CHANNEL = 1;            // radio channel 1-13 while not on Wi-Fi; must match too
-const char *MY_NAME      = "amoled";  // this board's name on your server
-const char *PARTNER_NAME = "stick";   // the other board's
+const char    *BOARD = "amoled";
+const uint8_t  LINK_CHANNEL = 1;            // radio channel 1-13 while not on Wi-Fi; the same on every device
 const unsigned long BEAT_SHOW_MS = 6000;    // how long the heart beats after one arrives
 const unsigned long DIM_AFTER_MS = 30000;   // dim the screen after 30 s of nothing happening
 const unsigned long OFF_AFTER_MS = 300000;  // and turn it off after 5 minutes (tap or a heart wakes it)
@@ -74,6 +82,93 @@ Arduino_OLED *panel = nullptr;   // created in setup(), once we know which scree
 Arduino_Canvas *gfx = nullptr;   // off-screen frame (in PSRAM), copied to the screen each frame
 uint8_t touchAddr = 0;
 
+// ==== LINK TYPES START (keep identical in heart_link_stick and heart_link_amoled) ====
+// Types for the LINK section further down. They're up here because the
+// Arduino IDE declares every function near the top of the sketch, and those
+// declarations need these types to exist already.
+const char *FW_VERSION = "2.0.0";
+const int MAX_WIFI = 6;     // Wi-Fi networks a device remembers
+const int MAX_PEERS = 16;   // other devices in the group
+
+struct WifiNetwork {
+  char ssid[33];
+  char pass[65];
+};
+
+// Everything the admin panel stores on the device (in its flash memory),
+// except the server's certificate, which is in serverCa
+struct DeviceConfig {
+  bool ok;                  // set up by the admin panel?
+  char name[16];            // this device's name, shown on the others
+  char group[9];            // group id, 8 hex digits
+  char groupName[41];
+  uint8_t key[32];          // the group's secret key
+  char host[64];            // your server
+  uint16_t port;
+  char user[16];            // this device's login: its device id
+  char pass[33];
+  WifiNetwork wifi[MAX_WIFI];
+  int wifiCount;
+};
+
+enum : uint8_t { MSG_HELLO = 1, MSG_HEART = 2, MSG_GOT_IT = 3 };
+
+// The 50-byte message that travels by radio and through the server.
+// Same layout as heart_link_server/admin/protocol.js.
+struct __attribute__((packed)) LinkMsg {
+  uint8_t  magic[2];   // 'H', '2'
+  uint8_t  kind;       // MSG_...
+  uint8_t  flags;      // 0
+  uint32_t group;      // group id
+  uint8_t  from[6];    // sender's MAC address
+  uint8_t  to[6];      // GOT_IT: who sent the heart; otherwise zeros
+  uint32_t counter;    // the sender's message counter: always goes up
+  uint16_t seq;        // HEART: heart number; GOT_IT: the heart being confirmed
+  char     name[16];   // sender's name
+  uint8_t  tag[8];     // HMAC-SHA256 of everything above, with the group key
+};
+
+enum Route : uint8_t { VIA_RADIO, VIA_INTERNET };
+enum EventType : uint8_t { EV_MSG, EV_STATUS };
+
+// Handed from the radio and server tasks to loop()
+struct Event {
+  EventType type;
+  Route via;
+  LinkMsg msg;          // EV_MSG
+  uint8_t mac[6];       // EV_STATUS: which device
+  bool online;          // EV_STATUS
+  bool removed;         // EV_STATUS: no status any more (removed in the admin panel)
+  char name[16];        // EV_STATUS
+};
+
+// Another device in the group, as far as this one knows
+struct Peer {
+  bool used;
+  uint8_t mac[6];
+  char name[16];
+  bool isAdmin;            // the admin panel's test hearts
+  bool hasStatus;          // the server has told us about it
+  bool online;             // ... and it's connected
+  unsigned long radioMs;   // last radio message from it (0: never)
+  bool counterSeen;        // replay protection: highest counter seen,
+  uint32_t highest;        // plus which of the 64 below it arrived
+  uint64_t window;
+  int32_t lastHeartSeq;    // last heart from it, so repeats are ignored
+  bool expected;           // reachable when our current heart was sent
+  bool acked;              // has confirmed our current heart
+};
+
+struct LinkSummary {
+  int total;               // other devices known in the group
+  int nearby;              // heard by radio in the last few seconds
+  int reachable;           // nearby, or online through the server
+  const char *onlyName;    // the other device's name, when there's just one
+};
+
+enum SendState { SEND_IDLE, SEND_PENDING, SEND_DELIVERED, SEND_PARTIAL, SEND_FAILED };
+// ==== LINK TYPES END ====
+
 // ==== SCENE START ====
 // Pure drawing code: given a View (what should be on screen right now), draw
 // one frame onto the canvas. No timing, touch or radio logic in here.
@@ -114,11 +209,19 @@ Spark sparks[MAX_SPARKS];
 enum LinkStatus : uint8_t { LINK_NONE, LINK_ONLINE, LINK_NEARBY };
 
 // What the bottom line says about the last heart we sent
-enum Footer : uint8_t { FOOT_HINT, FOOT_SENDING, FOOT_DELIVERED, FOOT_FAILED };
+enum Footer : uint8_t { FOOT_HINT, FOOT_SENDING, FOOT_DELIVERED, FOOT_PARTIAL, FOOT_FAILED, FOOT_HOLD };
+
+// What the whole screen shows
+enum Mode : uint8_t { MODE_RUN, MODE_UNSET, MODE_SETUP };
 
 struct View {
   unsigned long now;
-  LinkStatus link;  // can we reach the other board, and how
+  Mode  mode;        // normal, "not set up yet", or the Wi-Fi setup instructions
+  LinkStatus link;   // can we reach the others, and how
+  int   others;      // other devices known in the group
+  int   nearby;      // ... heard by radio just now
+  int   reachable;   // ... nearby or online
+  const char *onlyName;  // the other device's name, when there's just one
   bool  beating;     // a heart arrived: beat for a while
   float beat;        // 0 = resting, 1 = fully expanded
   float breath;      // 0-1, slow "breathing" while waiting
@@ -129,6 +232,10 @@ struct View {
   float flash;       // 0-1: the heart lights up for a moment after you send
   float ring;        // 0-1: how far the ring around your finger has spread, or -1 for no ring
   int   ringX, ringY;
+  const char *fromName;  // who sent the heart that's beating
+  int   acked, expected; // FOOT_DELIVERED / FOOT_PARTIAL: how many got our heart
+  const char *deviceId;  // MODE_UNSET
+  const char *apName, *apPass;   // MODE_SETUP
 };
 
 // A colour part way between two colours (f = 0 gives a, f = 1 gives b)
@@ -201,12 +308,52 @@ void drawSparks(unsigned long now) {
   }
 }
 
+// The screens for "not set up yet" and the Wi-Fi setup instructions
+void drawInfo(const View &v) {
+  gfx->fillScreen(COL_BG);
+  int cx = SCREEN_W / 2 + v.ox;
+  if (v.mode == MODE_UNSET) {
+    drawCentered("Heart Link", cx, 40 + v.oy, 3, COL_TEXT);
+    drawHeart(cx, 150 + v.oy, 50, mixColor(FLASH_RGB, HEART_RGB, 0.6f + 0.4f * v.breath));
+    drawCentered("Not set up yet", cx, 240 + v.oy, 3, COL_ONLINE);
+    drawCentered("Plug me into the server PC", cx, 290 + v.oy, 2, COL_DIMTEXT);
+    drawCentered("and add me in the admin panel.", cx, 314 + v.oy, 2, COL_DIMTEXT);
+    drawCentered(v.deviceId, cx, 400 + v.oy, 2, COL_DIMTEXT);
+    return;
+  }
+  drawCentered("Wi-Fi setup", cx, 28 + v.oy, 3, COL_TEXT);
+  drawCentered("1. On your phone, join", cx, 88 + v.oy, 2, COL_DIMTEXT);
+  drawCentered("this Wi-Fi network:", cx, 112 + v.oy, 2, COL_DIMTEXT);
+  drawCentered(v.apName, cx, 146 + v.oy, 3, COL_GOOD);
+  drawCentered("Password:", cx, 190 + v.oy, 2, COL_DIMTEXT);
+  drawCentered(v.apPass, cx, 220 + v.oy, 4, COL_GOOD);
+  drawCentered("2. Open the page that pops", cx, 290 + v.oy, 2, COL_DIMTEXT);
+  drawCentered("up, or go to", cx, 314 + v.oy, 2, COL_DIMTEXT);
+  drawCentered("192.168.4.1", cx, 342 + v.oy, 3, COL_ONLINE);
+  drawCentered("3. Choose your home Wi-Fi.", cx, 392 + v.oy, 2, COL_DIMTEXT);
+}
+
 void drawView(const View &v) {
+  if (v.mode != MODE_RUN) {
+    drawInfo(v);
+    return;
+  }
   gfx->fillScreen(COL_BG);
   int cx = SCREEN_W / 2 + v.ox;
 
-  // Top: is the other board in range?
-  const char *status = v.link == LINK_NEARBY ? "Stick nearby" : v.link == LINK_ONLINE ? "Stick online" : "Looking for the stick...";
+  // Top: can we reach the others? (by name with one other device, by count with more)
+  char status[40];
+  const char *how = v.link == LINK_NEARBY ? "nearby" : "online";
+  if (v.others == 0) {
+    snprintf(status, sizeof status, "Looking for the others...");
+  } else if (v.onlyName) {
+    if (v.link == LINK_NONE) snprintf(status, sizeof status, "Looking for %s...", v.onlyName);
+    else snprintf(status, sizeof status, "%s %s", v.onlyName, how);
+  } else if (v.link == LINK_NONE) {
+    snprintf(status, sizeof status, "Looking for the others...");
+  } else {
+    snprintf(status, sizeof status, "%d of %d %s", v.link == LINK_NEARBY ? v.nearby : v.reachable, v.others, how);
+  }
   uint16_t statusColor = v.link == LINK_NEARBY ? COL_GOOD : v.link == LINK_ONLINE ? COL_ONLINE : COL_DIMTEXT;
   gfx->setTextSize(2);
   int16_t bx, by;
@@ -218,7 +365,12 @@ void drawView(const View &v) {
   gfx->setTextColor(statusColor);
   gfx->print(status);
 
-  if (v.beating && v.showText) drawCentered(MESSAGE, cx, 72 + v.oy, 4, COL_TEXT);
+  if (v.beating && v.showText) drawCentered(MESSAGE, cx, 54 + v.oy, 4, COL_TEXT);
+  if (v.beating && v.fromName && v.fromName[0]) {
+    char from[24];
+    snprintf(from, sizeof from, "from %s", v.fromName);
+    drawCentered(from, cx, 90 + v.oy, 2, COL_SHINE);
+  }
 
   // The heart: beats when one arrives or when you tap, breathes gently otherwise
   float size = v.beating ? HEART_SIZE * (1 + BEAT_GROW * v.beat)
@@ -233,8 +385,23 @@ void drawView(const View &v) {
   switch (v.footer) {
     case FOOT_HINT:      drawCentered("Tap to send a heart", cx, 384 + v.oy, 2, COL_DIMTEXT); break;
     case FOOT_SENDING:   drawCentered("Sending...", cx, 384 + v.oy, 2, COL_TEXT); break;
-    case FOOT_DELIVERED: drawCentered("Delivered \x03", cx, 384 + v.oy, 2, COL_GOOD); break;
+    case FOOT_DELIVERED:
+      if (v.acked > 1) {
+        char all[32];
+        snprintf(all, sizeof all, "All %d got it \x03", v.acked);
+        drawCentered(all, cx, 384 + v.oy, 2, COL_GOOD);
+      } else {
+        drawCentered("Delivered \x03", cx, 384 + v.oy, 2, COL_GOOD);
+      }
+      break;
+    case FOOT_PARTIAL: {
+      char some[32];
+      snprintf(some, sizeof some, "%d of %d got it", v.acked, v.expected > v.acked ? v.expected : v.acked);
+      drawCentered(some, cx, 384 + v.oy, 2, COL_TEXT);
+      break;
+    }
     case FOOT_FAILED:    drawCentered("Didn't arrive. Try again?", cx, 384 + v.oy, 2, COL_BAD); break;
+    case FOOT_HOLD:      drawCentered("Keep holding for Wi-Fi setup", cx, 384 + v.oy, 2, COL_ONLINE); break;
   }
 
   if (v.sent > 0 || v.received > 0) {
@@ -245,13 +412,25 @@ void drawView(const View &v) {
 }
 
 #ifdef PREVIEW
-// Only used by tools/preview. 0 = waiting, 1 = just tapped while linked over
-// the internet (heart lit up, ring and hearts floating up), 2 = a heart arrived from the stick,
-// 3 = the stick is out of range.
+// Only used by tools/preview. 0 = waiting (one other device, Sam, nearby),
+// 1 = just tapped, in a group of 3 linked over the internet (heart lit up, ring
+// and hearts floating up), 2 = a heart arrived from Sam, 3 = Sam is out of
+// reach, 4 = not set up yet, 5 = Wi-Fi setup instructions.
 void drawScene(float value, bool) {
   int demo = value;
   View v = {};
   v.now = 10000;
+  v.mode = demo == 4 ? MODE_UNSET : demo == 5 ? MODE_SETUP : MODE_RUN;
+  v.deviceId = "hl3c84271a2b4c";
+  v.apName = "HeartLink-2B4C";
+  v.apPass = "40718823";
+  v.fromName = "Sam";
+  v.others = demo == 1 ? 2 : 1;
+  v.onlyName = v.others == 1 ? "Sam" : nullptr;
+  v.nearby = demo == 0 || demo == 2 ? 1 : 0;
+  v.reachable = demo == 3 ? 0 : demo == 1 ? 2 : 1;
+  v.acked = demo == 1 ? 2 : 1;
+  v.expected = v.acked;
   v.link = demo == 3 ? LINK_NONE : demo == 1 ? LINK_ONLINE : LINK_NEARBY;
   v.beating = demo == 2;
   v.beat = demo == 2 ? 0.9f : (demo == 1 ? 0.6f : 0);
@@ -277,152 +456,542 @@ void drawScene(float value, bool) {
 // ==== SCENE END ====
 
 // ==== LINK START (keep identical in heart_link_stick and heart_link_amoled) ====
-// How the two boards reach each other. Two routes, used side by side:
+// How the devices of a group reach each other. Version 2: groups of any size.
 //
-//  1. Direct radio (ESP-NOW), when the boards are near each other. Messages
-//     alternate between Espressif's long-range mode (about 2-2.5x the range of
-//     ordinary Wi-Fi) and the ordinary rate, so they get through whichever one
-//     the other board can hear.
-//  2. The internet (MQTT), through your own Mosquitto server, at any distance.
-//     Needs secrets.h (see secrets.example.h and heart_link_server/README.md).
+// A device is set up in the admin panel (heart_link_server/admin-panel.ps1)
+// over USB. The panel stores the device's name, its group and the group's
+// secret key, the server's address and a login of its own in the device's
+// flash memory. Nothing personal is compiled into the sketch.
 //
-// Every heart goes both ways at once. Each heart carries a number, so one that
-// arrives twice (or by both routes) is only counted once.
+// Two routes, used side by side:
+//  1. Direct radio (ESP-NOW broadcast), to devices nearby. Frames take turns
+//     between Espressif's long-range mode and the ordinary 1 Mbps rate.
+//  2. The internet (MQTT over TLS), through your Mosquitto server, at any
+//     distance. The server only lets a device into its own group's topics,
+//     and only lets it send as itself.
+// Every message is signed with the group's key (HMAC-SHA256), and carries a
+// counter that always goes up, so devices ignore anything from outside the
+// group, and old messages played back again.
 //
 // Messages:
-//   HELLO  every second over the radio, so each side knows the other is nearby
-//   HEART  a heart; re-sent a few times until the other side confirms
-//   GOT_IT the confirmation ("I got heart number N"), sent back the way it came
+//   HELLO  every second over the radio: "I'm here, I'm <name>"
+//   HEART  a heart for everyone in the group; re-sent until confirmed
+//   GOT_IT "I got your heart number N", sent back the way it came
+// Each device numbers its own hearts, so a heart that arrives twice (or by
+// both routes) is only counted once.
 
-struct WifiNetwork {
-  const char *ssid;
-  const char *password;
-};
-#if __has_include("secrets.h")
-#include "secrets.h"
-#define HAVE_INTERNET 1
-#else
-#define HAVE_INTERNET 0    // no secrets.h: direct radio only
-#endif
+DeviceConfig cfg;
+String serverCa;                   // your server's certificate authority (PEM)
+Preferences prefs;
+uint8_t myMac[6];
+char myId[15];                     // "hl" + the 12 hex digits of the MAC address
+uint32_t myGroup = 0;              // cfg.group as a number
+Peer peers[MAX_PEERS];
+QueueHandle_t inbox;               // radio and server hand messages over here
 
-enum : uint8_t { MSG_HELLO = 1, MSG_HEART = 2, MSG_GOT_IT = 3 };
-
-struct __attribute__((packed)) LinkMsg {
-  uint32_t magic;   // identifies our messages, so other ESP-NOW gadgets are ignored
-  uint8_t  kind;    // MSG_...
-  uint16_t seq;     // which heart this is about
-};
-
-enum Route : uint8_t { VIA_RADIO, VIA_INTERNET };
-struct Inbound {
-  LinkMsg msg;
-  Route via;
-};
-
-const uint32_t LINK_MAGIC = 0x48524C01u ^ LINK_CODE;   // "HRL" + version 1, mixed with LINK_CODE
-const uint8_t  BROADCAST_ADDR[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-const unsigned long HELLO_EVERY_MS  = 1000;
-const unsigned long ANNOUNCE_EVERY_MS = 30000;   // re-tell the server we're online
-const unsigned long LINK_TIMEOUT_MS = 7000;   // not "nearby" if nothing heard for this long
-const unsigned long RETRY_MS        = 250;
-const int           MAX_TRIES       = 12;     // ~3 s of trying before "not delivered"
-
-enum SendState { SEND_IDLE, SEND_PENDING, SEND_DELIVERED, SEND_FAILED };
-
-QueueHandle_t inbox;              // the radio and the internet hand messages over here
-unsigned long lastHeardMs = 0;    // last radio message from the other board
-bool everHeard = false;
-uint16_t nextSeq;                 // number for the next heart we send
-uint16_t sendingSeq;              // the heart we're trying to deliver
+uint16_t nextSeq;                  // number for the next heart we send
+uint16_t sendingSeq;               // the heart we're delivering
 int sendTries = 0;
 unsigned long lastTryMs = 0;
 SendState sendState = SEND_IDLE;
-unsigned long sendStateMs = 0;    // when sendState last changed
-int32_t lastHeartSeq = -1;        // the last heart we received (to ignore repeats)
+unsigned long sendStateMs = 0;     // when sendState last changed
+int sendExpected = 0;              // devices reachable when we sent it
+int sendAcked = 0;                 // devices that confirmed it
+char lastFromName[16] = "";        // who sent the latest heart we received
 
-volatile bool mqttConnected = false;   // we're connected to the server
-volatile bool partnerOnline = false;   // the server says the other board is connected too
+uint32_t nextCounter = 1, counterLimit = 0;
+
+volatile bool mqttConnected = false;
 esp_mqtt_client_handle_t mqtt = nullptr;
-char myMsgTopic[64], myStatusTopic[64], partnerMsgTopic[64], partnerStatusTopic[64];
+char myMsgTopic[64], myStatusTopic[64], groupMsgTopic[64], groupStatusTopic[64];
+char statusOnline[200], statusOffline[200];
+volatile bool portalActive = false;   // Wi-Fi setup page open (see PORTAL)
+WiFiMulti wifiMulti;
 
-// Runs in the Wi-Fi task, not in loop(): just pass the message on
-void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
-  if (len != sizeof(LinkMsg)) return;
-  Inbound in;
-  memcpy(&in.msg, data, sizeof in.msg);
-  if (in.msg.magic != LINK_MAGIC) return;
-  in.via = VIA_RADIO;
-  xQueueSend(inbox, &in, 0);
+const uint8_t BROADCAST_ADDR[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+const uint8_t ADMIN_MAC[6] = {0x02, 0, 0, 0, 0, 0};   // the admin panel's test hearts
+const unsigned long HELLO_EVERY_MS    = 1000;
+const unsigned long ANNOUNCE_EVERY_MS = 30000;   // re-tell the server we're online
+const unsigned long LINK_TIMEOUT_MS   = 7000;    // not "nearby" if nothing heard for this long
+const unsigned long RETRY_MS          = 250;
+const int           MAX_TRIES         = 12;      // ~3 s of trying
+const uint32_t      COUNTER_BLOCK     = 4096;    // counters reserved per flash write
+
+// ---- Settings stored on the device ----------------------------------------
+
+bool parseHex(const char *hex, uint8_t *out, size_t n) {
+  if (strlen(hex) != n * 2) return false;
+  for (size_t i = 0; i < n; i++) {
+    char byteText[3] = {hex[2 * i], hex[2 * i + 1], 0};
+    char *end;
+    out[i] = (uint8_t)strtoul(byteText, &end, 16);
+    if (*end) return false;
+  }
+  return true;
 }
 
-// Radio messages take turns between long-range mode and the ordinary rate
-void sendRadio(uint8_t kind, uint16_t seq) {
+void copyText(char *dst, size_t size, const char *src) {
+  strncpy(dst, src ? src : "", size - 1);
+  dst[size - 1] = 0;
+}
+
+void loadConfig() {
+  memset(&cfg, 0, sizeof cfg);
+  prefs.begin("heartlink", true);
+  copyText(cfg.name, sizeof cfg.name, prefs.getString("name", "").c_str());
+  copyText(cfg.group, sizeof cfg.group, prefs.getString("group", "").c_str());
+  copyText(cfg.groupName, sizeof cfg.groupName, prefs.getString("gname", "").c_str());
+  copyText(cfg.host, sizeof cfg.host, prefs.getString("host", "").c_str());
+  copyText(cfg.user, sizeof cfg.user, prefs.getString("user", "").c_str());
+  copyText(cfg.pass, sizeof cfg.pass, prefs.getString("pass", "").c_str());
+  cfg.port = prefs.getUShort("port", 8883);
+  serverCa = prefs.getString("ca", "");
+  bool haveKey = prefs.getBytes("key", cfg.key, sizeof cfg.key) == sizeof cfg.key;
+  String wifiJson = prefs.getString("wifi", "[]");
+  prefs.end();
+
+  JsonDocument doc;
+  if (!deserializeJson(doc, wifiJson)) {
+    for (JsonObject n : doc.as<JsonArray>()) {
+      if (cfg.wifiCount >= MAX_WIFI) break;
+      copyText(cfg.wifi[cfg.wifiCount].ssid, sizeof cfg.wifi[0].ssid, n["s"] | "");
+      copyText(cfg.wifi[cfg.wifiCount].pass, sizeof cfg.wifi[0].pass, n["p"] | "");
+      if (cfg.wifi[cfg.wifiCount].ssid[0]) cfg.wifiCount++;
+    }
+  }
+  cfg.ok = haveKey && cfg.name[0] && strlen(cfg.group) == 8 && cfg.host[0] && cfg.user[0];
+  myGroup = strtoul(cfg.group, nullptr, 16);
+}
+
+void saveWifiList() {
+  JsonDocument doc;
+  JsonArray list = doc.to<JsonArray>();
+  for (int i = 0; i < cfg.wifiCount; i++) {
+    JsonObject n = list.add<JsonObject>();
+    n["s"] = cfg.wifi[i].ssid;
+    n["p"] = cfg.wifi[i].pass;
+  }
+  String text;
+  serializeJson(doc, text);
+  prefs.begin("heartlink", false);
+  prefs.putString("wifi", text);
+  prefs.end();
+}
+
+// Puts a network first in the list (the newest is tried first if several are in range)
+void rememberWifi(const char *ssid, const char *pass) {
+  WifiNetwork keep[MAX_WIFI];
+  int n = 0;
+  copyText(keep[n].ssid, sizeof keep[n].ssid, ssid);
+  copyText(keep[n].pass, sizeof keep[n].pass, pass);
+  n++;
+  for (int i = 0; i < cfg.wifiCount && n < MAX_WIFI; i++) {
+    if (strcmp(cfg.wifi[i].ssid, ssid) != 0) keep[n++] = cfg.wifi[i];
+  }
+  memcpy(cfg.wifi, keep, sizeof keep);
+  cfg.wifiCount = n;
+  saveWifiList();
+}
+
+// ---- Set-up over USB (the admin panel's side is in admin/app.js) ------------
+// "HL HELLO"           -> "HL DEVICE {json}"
+// "HL CONFIG <base64>" -> "HL OK" or "HL ERROR <reason>", then restarts
+// "HL FORGET"          -> forgets all settings, "HL OK", then restarts
+
+String serialLine;
+unsigned long restartAtMs = 0;    // when set, restart at that time
+
+void replyDevice() {
+  JsonDocument doc;
+  doc["id"] = myId;
+  doc["board"] = BOARD;
+  doc["fw"] = FW_VERSION;
+  doc["name"] = cfg.name;
+  doc["group"] = cfg.group;
+  doc["provisioned"] = cfg.ok;
+  doc["wifiCount"] = cfg.wifiCount;
+  Serial.print("HL DEVICE ");
+  serializeJson(doc, Serial);
+  Serial.println();
+}
+
+const char *applyConfig(const String &b64) {
+  size_t jsonLen = 0;
+  static uint8_t json[6144];
+  if (mbedtls_base64_decode(json, sizeof json - 1, &jsonLen, (const uint8_t *)b64.c_str(), b64.length()) != 0) return "bad base64";
+  json[jsonLen] = 0;
+  JsonDocument doc;
+  if (deserializeJson(doc, (const char *)json)) return "bad JSON";
+
+  const char *name = doc["name"] | "";
+  const char *group = doc["group"] | "";
+  const char *keyHex = doc["key"] | "";
+  const char *host = doc["host"] | "";
+  const char *user = doc["user"] | "";
+  const char *pass = doc["pass"] | "";
+  const char *ca = doc["ca"] | "";
+  uint8_t key[32], groupBytes[4];
+  if (doc["v"] != 2) return "this needs version 2 settings";
+  if (!name[0] || strlen(name) > 15) return "name must be 1-15 characters";
+  if (!parseHex(group, groupBytes, 4)) return "bad group id";
+  if (!parseHex(keyHex, key, 32)) return "bad group key";
+  if (!host[0] || strlen(host) > 63 || !user[0] || strlen(user) > 15 || strlen(pass) > 32) return "bad server login";
+  if (strcmp(user, myId) != 0) return "login is for another device";
+  if (!strstr(ca, "BEGIN CERTIFICATE")) return "missing certificate";
+
+  prefs.begin("heartlink", false);
+  prefs.putString("name", name);
+  prefs.putString("group", group);
+  prefs.putString("gname", doc["groupName"] | "");
+  prefs.putBytes("key", key, sizeof key);
+  prefs.putString("host", host);
+  prefs.putUShort("port", doc["port"] | 8883);
+  prefs.putString("user", user);
+  prefs.putString("pass", pass);
+  prefs.putString("ca", ca);
+  prefs.end();
+
+  // Wi-Fi networks are only replaced when the panel sends some, so a
+  // re-set-up device keeps the networks its owner entered
+  if (doc["wifi"].is<JsonArray>()) {
+    cfg.wifiCount = 0;
+    for (JsonObject n : doc["wifi"].as<JsonArray>()) {
+      const char *s = n["s"] | "";
+      if (!s[0] || cfg.wifiCount >= MAX_WIFI) continue;
+      copyText(cfg.wifi[cfg.wifiCount].ssid, sizeof cfg.wifi[0].ssid, s);
+      copyText(cfg.wifi[cfg.wifiCount].pass, sizeof cfg.wifi[0].pass, n["p"] | "");
+      cfg.wifiCount++;
+    }
+    saveWifiList();
+  }
+  return nullptr;
+}
+
+void handleSerialLine(const String &line) {
+  if (line == "HL HELLO") {
+    replyDevice();
+  } else if (line.startsWith("HL CONFIG ")) {
+    const char *error = applyConfig(line.substring(10));
+    if (error) {
+      Serial.printf("HL ERROR %s\n", error);
+    } else {
+      Serial.println("HL OK");
+      restartAtMs = millis() + 500;
+    }
+  } else if (line == "HL FORGET") {
+    prefs.begin("heartlink", false);
+    uint32_t counter = prefs.getUInt("ctr", 1);
+    prefs.clear();
+    prefs.putUInt("ctr", counter);   // the counter must never go back
+    prefs.end();
+    Serial.println("HL OK");
+    restartAtMs = millis() + 500;
+  }
+}
+
+void provisioningPoll(unsigned long now) {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n') {
+      handleSerialLine(serialLine);
+      serialLine = "";
+    } else if (c != '\r' && serialLine.length() < 9000) {
+      serialLine += c;
+    }
+  }
+  if (restartAtMs && (long)(now - restartAtMs) >= 0) {
+    Serial.flush();
+    ESP.restart();
+  }
+}
+
+// ---- Signed messages ---------------------------------------------------------
+
+// The message counter must always go up, even after a restart. Blocks of
+// counters are reserved in flash, so it's only written now and then.
+uint32_t takeCounter() {
+  if (nextCounter >= counterLimit) {
+    counterLimit = nextCounter + COUNTER_BLOCK;
+    prefs.begin("heartlink", false);
+    prefs.putUInt("ctr", counterLimit);
+    prefs.end();
+  }
+  return nextCounter++;
+}
+
+void computeTag(const LinkMsg &m, uint8_t out[32]) {
+  mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), cfg.key, sizeof cfg.key,
+                  (const uint8_t *)&m, offsetof(LinkMsg, tag), out);
+}
+
+LinkMsg makeMsg(uint8_t kind, const uint8_t *to, uint16_t seq) {
+  LinkMsg m;
+  memset(&m, 0, sizeof m);
+  m.magic[0] = 'H';
+  m.magic[1] = '2';
+  m.kind = kind;
+  m.group = myGroup;
+  memcpy(m.from, myMac, 6);
+  if (to) memcpy(m.to, to, 6);
+  m.counter = takeCounter();
+  m.seq = seq;
+  copyText(m.name, sizeof m.name, cfg.name);
+  uint8_t tag[32];
+  computeTag(m, tag);
+  memcpy(m.tag, tag, sizeof m.tag);
+  return m;
+}
+
+bool signatureOk(const LinkMsg &m) {
+  uint8_t tag[32];
+  computeTag(m, tag);
+  uint8_t diff = 0;
+  for (size_t i = 0; i < sizeof m.tag; i++) diff |= tag[i] ^ m.tag[i];
+  return diff == 0;
+}
+
+// Replay protection: accept each counter value once, and only if it's new or
+// one of the last 64 (messages can arrive slightly out of order across routes)
+bool counterIsNew(Peer &p, uint32_t c) {
+  if (!p.counterSeen) {
+    p.counterSeen = true;
+    p.highest = c;
+    p.window = 1;
+    return true;
+  }
+  if (c > p.highest) {
+    uint32_t shift = c - p.highest;
+    p.window = shift >= 64 ? 1 : (p.window << shift) | 1;
+    p.highest = c;
+    return true;
+  }
+  uint32_t back = p.highest - c;
+  if (back >= 64) return false;
+  uint64_t bit = 1ULL << back;
+  if (p.window & bit) return false;
+  p.window |= bit;
+  return true;
+}
+
+// ---- Other devices in the group ----------------------------------------------
+
+Peer *findPeer(const uint8_t *mac, bool create) {
+  for (auto &p : peers) {
+    if (p.used && memcmp(p.mac, mac, 6) == 0) return &p;
+  }
+  if (!create) return nullptr;
+  for (auto &p : peers) {
+    if (!p.used) {
+      memset(&p, 0, sizeof p);
+      p.used = true;
+      memcpy(p.mac, mac, 6);
+      p.lastHeartSeq = -1;
+      p.isAdmin = memcmp(mac, ADMIN_MAC, 6) == 0;
+      return &p;
+    }
+  }
+  return nullptr;   // table full
+}
+
+bool peerNearby(const Peer &p, unsigned long now) {
+  return p.radioMs && now - p.radioMs < LINK_TIMEOUT_MS;
+}
+
+bool peerReachable(const Peer &p, unsigned long now) {
+  return peerNearby(p, now) || (mqttConnected && p.online);
+}
+
+LinkSummary linkSummary(unsigned long now) {
+  LinkSummary s = {0, 0, 0, nullptr};
+  for (auto &p : peers) {
+    if (!p.used || p.isAdmin || (!p.hasStatus && !p.radioMs)) continue;
+    s.total++;
+    if (peerNearby(p, now)) s.nearby++;
+    if (peerReachable(p, now)) s.reachable++;
+    s.onlyName = p.name;
+  }
+  if (s.total != 1) s.onlyName = nullptr;
+  return s;
+}
+
+// What the top line shows: nearby (radio), online (internet), or neither
+LinkStatus linkStatus(unsigned long now) {
+  LinkSummary s = linkSummary(now);
+  if (s.nearby) return LINK_NEARBY;
+  if (s.reachable) return LINK_ONLINE;
+  return LINK_NONE;
+}
+
+// ---- Sending -----------------------------------------------------------------
+
+// Radio frames take turns between long-range mode and the ordinary rate
+void sendRadio(uint8_t kind, const uint8_t *to, uint16_t seq) {
   static bool longRange = true;
   esp_now_rate_config_t rate = {};
   rate.phymode = longRange ? WIFI_PHY_MODE_LR : WIFI_PHY_MODE_11B;
   rate.rate = longRange ? WIFI_PHY_RATE_LORA_250K : WIFI_PHY_RATE_1M_L;
   esp_now_set_peer_rate_config(BROADCAST_ADDR, &rate);
   longRange = !longRange;
-  LinkMsg m = {LINK_MAGIC, kind, seq};
+  LinkMsg m = makeMsg(kind, to, seq);
   esp_now_send(BROADCAST_ADDR, (const uint8_t *)&m, sizeof m);
 }
 
-void sendInternet(uint8_t kind, uint16_t seq) {
+void sendInternet(uint8_t kind, const uint8_t *to, uint16_t seq) {
   if (!mqtt || !mqttConnected) return;
-  LinkMsg m = {LINK_MAGIC, kind, seq};
+  LinkMsg m = makeMsg(kind, to, seq);
   // enqueue rather than publish: it never makes loop() wait for the network
   esp_mqtt_client_enqueue(mqtt, myMsgTopic, (const char *)&m, sizeof m, 1, 0, true);
 }
 
-#if HAVE_INTERNET
-WiFiMulti wifiMulti;
-
-bool topicIs(esp_mqtt_event_handle_t e, const char *topic) {
-  return e->topic_len == (int)strlen(topic) && strncmp(e->topic, topic, e->topic_len) == 0;
+void sendHeart(unsigned long now) {
+  sendingSeq = nextSeq++;
+  sendTries = 0;
+  lastTryMs = now - RETRY_MS;   // send the first try straight away
+  sendState = SEND_PENDING;
+  sendStateMs = now;
+  sendAcked = 0;
+  sendExpected = 0;
+  for (auto &p : peers) {
+    p.acked = false;
+    p.expected = p.used && !p.isAdmin && peerReachable(p, now);
+    if (p.expected) sendExpected++;
+  }
 }
 
-// Runs in the MQTT client's own task
+// ---- Receiving (the radio and server tasks only queue; loop() does the work) --
+
+// Runs in the Wi-Fi task
+void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  if (len != sizeof(LinkMsg) || data[0] != 'H' || data[1] != '2') return;
+  Event e;
+  e.type = EV_MSG;
+  e.via = VIA_RADIO;
+  memcpy(&e.msg, data, sizeof e.msg);
+  xQueueSend(inbox, &e, 0);
+}
+
+bool parseDeviceId(const char *id, size_t len, uint8_t *mac) {
+  if (len != 14 || id[0] != 'h' || id[1] != 'l') return false;
+  char hex[13];
+  memcpy(hex, id + 2, 12);
+  hex[12] = 0;
+  return parseHex(hex, mac, 6);
+}
+
+// Runs in the MQTT client's task
 void onMqttEvent(void *, esp_event_base_t, int32_t id, void *data) {
   esp_mqtt_event_handle_t e = (esp_mqtt_event_handle_t)data;
   if (id == MQTT_EVENT_CONNECTED) {
     mqttConnected = true;
-    esp_mqtt_client_subscribe_single(mqtt, partnerMsgTopic, 1);
-    esp_mqtt_client_subscribe_single(mqtt, partnerStatusTopic, 1);
-    esp_mqtt_client_publish(mqtt, myStatusTopic, "online", 0, 1, 1);   // kept by the server for the other board
+    esp_mqtt_client_subscribe_single(mqtt, groupMsgTopic, 1);
+    esp_mqtt_client_subscribe_single(mqtt, groupStatusTopic, 1);
+    esp_mqtt_client_publish(mqtt, myStatusTopic, statusOnline, 0, 1, 1);
     Serial.println("Internet: connected to the server");
   } else if (id == MQTT_EVENT_DISCONNECTED) {
     if (mqttConnected) Serial.println("Internet: lost the server");
     mqttConnected = false;
-    partnerOnline = false;
   } else if (id == MQTT_EVENT_DATA) {
-    if (topicIs(e, partnerStatusTopic)) {
-      bool online = e->data_len == 6 && memcmp(e->data, "online", 6) == 0;
-      if (online != partnerOnline) Serial.printf("Internet: the other board is %s\n", online ? "online" : "offline");
-      partnerOnline = online;
-    } else if (topicIs(e, partnerMsgTopic) && e->data_len == sizeof(LinkMsg)) {
-      Inbound in;
-      memcpy(&in.msg, e->data, sizeof in.msg);
-      if (in.msg.magic != LINK_MAGIC) return;
-      in.via = VIA_INTERNET;
-      xQueueSend(inbox, &in, 0);
+    // heartlink/v2/<group>/<device>/<msg|status>
+    size_t prefixLen = strlen(groupMsgTopic) - strlen("+/msg");
+    if (e->topic_len <= (int)prefixLen || strncmp(e->topic, groupMsgTopic, prefixLen) != 0) return;
+    const char *device = e->topic + prefixLen;
+    const char *slash = (const char *)memchr(device, '/', e->topic_len - prefixLen);
+    if (!slash) return;
+    size_t deviceLen = slash - device;
+    size_t restLen = e->topic + e->topic_len - slash;
+    Event ev;
+    memset(&ev, 0, sizeof ev);
+    if (restLen == 4 && memcmp(slash, "/msg", 4) == 0) {
+      if (e->data_len != sizeof(LinkMsg)) return;
+      ev.type = EV_MSG;
+      ev.via = VIA_INTERNET;
+      memcpy(&ev.msg, e->data, sizeof ev.msg);
+      xQueueSend(inbox, &ev, 0);
+    } else if (restLen == 7 && memcmp(slash, "/status", 7) == 0) {
+      if (!parseDeviceId(device, deviceLen, ev.mac) || memcmp(ev.mac, myMac, 6) == 0) return;
+      ev.type = EV_STATUS;
+      if (e->data_len == 0) {
+        ev.removed = true;
+      } else {
+        JsonDocument doc;
+        if (deserializeJson(doc, e->data, e->data_len)) return;
+        ev.online = doc["online"] | false;
+        copyText(ev.name, sizeof ev.name, doc["name"] | "");
+      }
+      xQueueSend(inbox, &ev, 0);
     }
   }
 }
 
-// Keeps the board on Wi-Fi, joining the strongest network from secrets.h, and
-// moving to another one when its network goes away (say, from home Wi-Fi to a
-// phone hotspot). It has its own task because looking for networks takes a few
-// seconds.
+// Returns true when a new heart has arrived
+bool handleEvent(const Event &e, unsigned long now) {
+  if (e.type == EV_STATUS) {
+    Peer *p = findPeer(e.mac, !e.removed);
+    if (!p) return false;
+    if (e.removed) {
+      p->hasStatus = false;
+      p->online = false;
+      return false;
+    }
+    if (p->hasStatus && p->online != e.online) {
+      Serial.printf("%s is %s\n", e.name[0] ? e.name : "a device", e.online ? "online" : "offline");
+    }
+    p->hasStatus = true;
+    p->online = e.online;
+    if (e.name[0]) copyText(p->name, sizeof p->name, e.name);
+    return false;
+  }
+
+  const LinkMsg &m = e.msg;
+  if (m.magic[0] != 'H' || m.magic[1] != '2' || m.group != myGroup) return false;   // another group
+  if (memcmp(m.from, myMac, 6) == 0) return false;                                  // our own
+  if (!signatureOk(m)) return false;                                                // not signed with our key
+  Peer *p = findPeer(m.from, true);
+  if (!p || !counterIsNew(*p, m.counter)) return false;                             // replayed
+  char name[16];
+  copyText(name, sizeof name, m.name);
+  if (name[0]) copyText(p->name, sizeof p->name, name);
+  if (e.via == VIA_RADIO) p->radioMs = now ? now : 1;
+
+  if (m.kind == MSG_HEART) {
+    // confirm every copy, the way it came, so the sender stops retrying
+    if (e.via == VIA_RADIO) sendRadio(MSG_GOT_IT, m.from, m.seq);
+    else sendInternet(MSG_GOT_IT, m.from, m.seq);
+    if ((int32_t)m.seq != p->lastHeartSeq) {
+      p->lastHeartSeq = m.seq;
+      copyText(lastFromName, sizeof lastFromName, p->name);
+      Serial.printf("Heart from %s, by %s\n", p->name, e.via == VIA_RADIO ? "radio" : "internet");
+      return true;
+    }
+  } else if (m.kind == MSG_GOT_IT && memcmp(m.to, myMac, 6) == 0 && sendState == SEND_PENDING && m.seq == sendingSeq) {
+    if (!p->acked) {
+      p->acked = true;
+      sendAcked++;
+      Serial.printf("%s got it (by %s)\n", p->name, e.via == VIA_RADIO ? "radio" : "internet");
+    }
+    if (sendExpected > 0 && sendAcked >= sendExpected) {
+      sendState = SEND_DELIVERED;
+      sendStateMs = now;
+    }
+  }
+  return false;
+}
+
+// ---- Wi-Fi and the server ------------------------------------------------------
+
+// Keeps the device on Wi-Fi, joining the strongest network it knows, and
+// moving to another one when its network goes away (say, from home Wi-Fi to
+// a phone hotspot). Own task, because looking for networks takes seconds.
 void wifiTask(void *) {
   // We do all the reconnecting here. Arduino's own automatic reconnect keeps
-  // retrying the network that just went away, and while it does, the board
+  // retrying the network that just went away, and while it does, the device
   // can't look for the others.
   WiFi.setAutoReconnect(false);
-  for (const auto &n : WIFI_NETWORKS) wifiMulti.addAP(n.ssid, n.password);
+  for (int i = 0; i < cfg.wifiCount; i++) wifiMulti.addAP(cfg.wifi[i].ssid, cfg.wifi[i].pass);
   bool wasConnected = false;
   for (;;) {
-    if (WiFi.status() == WL_CONNECTED) {
-      wasConnected = true;
+    if (portalActive || WiFi.status() == WL_CONNECTED) {
+      if (WiFi.status() == WL_CONNECTED) wasConnected = true;
       vTaskDelay(pdMS_TO_TICKS(3000));
       continue;
     }
@@ -436,58 +1005,76 @@ void wifiTask(void *) {
       Serial.printf("Wi-Fi: joined %s (channel %d)\n", WiFi.SSID().c_str(), WiFi.channel());
       wasConnected = true;
     } else {
-      // None of our networks is here. Go back to LINK_CHANNEL, where a board
+      // None of our networks is here. Go back to LINK_CHANNEL, where a device
       // that isn't on Wi-Fi listens, and look again in 20 seconds.
       esp_wifi_set_channel(LINK_CHANNEL, WIFI_SECOND_CHAN_NONE);
-      Serial.println("Wi-Fi: none of the networks in secrets.h found; looking again in 20 s");
+      Serial.println("Wi-Fi: none of my networks found; looking again in 20 s");
       vTaskDelay(pdMS_TO_TICKS(20000));
     }
   }
 }
 
 void internetBegin() {
-  snprintf(myMsgTopic, sizeof myMsgTopic, "heartlink/%lu/%s/msg", (unsigned long)LINK_CODE, MY_NAME);
-  snprintf(myStatusTopic, sizeof myStatusTopic, "heartlink/%lu/%s/status", (unsigned long)LINK_CODE, MY_NAME);
-  snprintf(partnerMsgTopic, sizeof partnerMsgTopic, "heartlink/%lu/%s/msg", (unsigned long)LINK_CODE, PARTNER_NAME);
-  snprintf(partnerStatusTopic, sizeof partnerStatusTopic, "heartlink/%lu/%s/status", (unsigned long)LINK_CODE, PARTNER_NAME);
-  static char clientId[48];
-  snprintf(clientId, sizeof clientId, "heartlink-%s-%lu", MY_NAME, (unsigned long)LINK_CODE);
+  snprintf(myMsgTopic, sizeof myMsgTopic, "heartlink/v2/%s/%s/msg", cfg.group, cfg.user);
+  snprintf(myStatusTopic, sizeof myStatusTopic, "heartlink/v2/%s/%s/status", cfg.group, cfg.user);
+  snprintf(groupMsgTopic, sizeof groupMsgTopic, "heartlink/v2/%s/+/msg", cfg.group);
+  snprintf(groupStatusTopic, sizeof groupStatusTopic, "heartlink/v2/%s/+/status", cfg.group);
+  JsonDocument doc;
+  doc["online"] = true;
+  doc["name"] = cfg.name;
+  doc["board"] = BOARD;
+  doc["fw"] = FW_VERSION;
+  serializeJson(doc, statusOnline, sizeof statusOnline);
+  doc["online"] = false;
+  serializeJson(doc, statusOffline, sizeof statusOffline);
 
-  esp_mqtt_client_config_t cfg = {};
-  cfg.broker.address.hostname = MQTT_HOST;
-  cfg.broker.address.port = MQTT_PORT;
-  cfg.broker.address.transport = MQTT_TRANSPORT_OVER_SSL;   // encrypted
-  cfg.broker.verification.certificate = MQTT_CA_CERT;
-  // Only a server holding a certificate made by YOUR certificate authority
-  // (MQTT_CA_CERT) is accepted, so the name check can safely be skipped. That
-  // lets a board at home use the server's local address instead of its name.
-  cfg.broker.verification.skip_cert_common_name_check = true;
-  cfg.credentials.client_id = clientId;
-  cfg.credentials.username = MQTT_USER;
-  cfg.credentials.authentication.password = MQTT_PASSWORD;
-  cfg.session.keepalive = 30;
-  // If this board vanishes, the server tells the other board it's offline
-  cfg.session.last_will.topic = myStatusTopic;
-  cfg.session.last_will.msg = "offline";
-  cfg.session.last_will.qos = 1;
-  cfg.session.last_will.retain = 1;
-
-  mqtt = esp_mqtt_client_init(&cfg);
+  esp_mqtt_client_config_t mc = {};
+  mc.broker.address.hostname = cfg.host;
+  mc.broker.address.port = cfg.port;
+  mc.broker.address.transport = MQTT_TRANSPORT_OVER_SSL;   // encrypted
+  mc.broker.verification.certificate = serverCa.c_str();
+  // Only a server holding a certificate made by YOUR certificate authority is
+  // accepted, so the name check can safely be skipped. That lets a device at
+  // home use the server's local address instead of its internet name.
+  mc.broker.verification.skip_cert_common_name_check = true;
+  mc.credentials.client_id = cfg.user;
+  mc.credentials.username = cfg.user;
+  mc.credentials.authentication.password = cfg.pass;
+  mc.session.keepalive = 30;
+  // If this device vanishes, the server tells the others it's offline
+  mc.session.last_will.topic = myStatusTopic;
+  mc.session.last_will.msg = statusOffline;
+  mc.session.last_will.qos = 1;
+  mc.session.last_will.retain = 1;
+  mqtt = esp_mqtt_client_init(&mc);
   if (!mqtt) {
     Serial.println("Internet: couldn't set up the MQTT client");
     return;
   }
   esp_mqtt_client_register_event(mqtt, MQTT_EVENT_ANY, onMqttEvent, nullptr);
   esp_mqtt_client_start(mqtt);   // keeps reconnecting by itself whenever Wi-Fi is up
-  xTaskCreatePinnedToCore(wifiTask, "wifi", 6144, nullptr, 1, nullptr, 0);
+  if (cfg.wifiCount > 0) xTaskCreatePinnedToCore(wifiTask, "wifi", 6144, nullptr, 1, nullptr, 0);
 }
-#endif
+
+// Reads this device's identity and settings. Call first thing in setup().
+void identityBegin() {
+  WiFi.mode(WIFI_STA);
+  esp_read_mac(myMac, ESP_MAC_WIFI_STA);
+  snprintf(myId, sizeof myId, "hl%02x%02x%02x%02x%02x%02x", myMac[0], myMac[1], myMac[2], myMac[3], myMac[4], myMac[5]);
+  loadConfig();
+  Serial.printf("Heart Link %s, device id %s: %s\n", FW_VERSION, myId,
+                cfg.ok ? cfg.name : "not set up yet (use the admin panel)");
+}
 
 bool linkBegin() {
-  inbox = xQueueCreate(16, sizeof(Inbound));
-  nextSeq = esp_random();   // random start, so a restarted board's hearts aren't taken as repeats
-  WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);     // keep the radio listening all the time
+  if (!cfg.ok) return false;
+  inbox = xQueueCreate(24, sizeof(Event));
+  nextSeq = esp_random();
+  prefs.begin("heartlink", true);
+  nextCounter = prefs.getUInt("ctr", 1);
+  prefs.end();
+  counterLimit = nextCounter;   // reserves a new block on first use
+  WiFi.setSleep(false);         // keep the radio listening all the time
   // Ordinary Wi-Fi (to join a home router) plus Espressif's long-range mode
   esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N | WIFI_PROTOCOL_LR);
   esp_wifi_set_channel(LINK_CHANNEL, WIFI_SECOND_CHAN_NONE);
@@ -499,62 +1086,28 @@ bool linkBegin() {
   peer.ifidx = WIFI_IF_STA;
   peer.encrypt = false;
   if (esp_now_add_peer(&peer) != ESP_OK) return false;
-#if HAVE_INTERNET
   internetBegin();
-#else
-  Serial.println("No secrets.h: hearts go by direct radio only");
-#endif
   return true;
-}
-
-// What the top line shows: nearby (radio), online (internet), or neither
-LinkStatus linkStatus(unsigned long now) {
-  if (everHeard && now - lastHeardMs < LINK_TIMEOUT_MS) return LINK_NEARBY;
-  if (mqttConnected && partnerOnline) return LINK_ONLINE;
-  return LINK_NONE;
-}
-
-void sendHeart(unsigned long now) {
-  sendingSeq = nextSeq++;
-  sendTries = 0;
-  lastTryMs = now - RETRY_MS;   // send the first try straight away
-  sendState = SEND_PENDING;
-  sendStateMs = now;
 }
 
 // Call every loop(). Returns true when a new heart has just arrived.
 bool linkUpdate(unsigned long now) {
+  if (!cfg.ok) return false;
   bool gotHeart = false;
-  Inbound in;
-  while (xQueueReceive(inbox, &in, 0)) {
-    const LinkMsg &m = in.msg;
-    if (in.via == VIA_RADIO) {
-      lastHeardMs = now;
-      everHeard = true;
-    }
-    if (m.kind == MSG_HEART) {
-      // confirm every copy, the way it came, so the sender stops retrying
-      if (in.via == VIA_RADIO) sendRadio(MSG_GOT_IT, m.seq);
-      else sendInternet(MSG_GOT_IT, m.seq);
-      if (m.seq != lastHeartSeq) {
-        lastHeartSeq = m.seq;
-        gotHeart = true;
-        Serial.printf("Heart arrived by %s\n", in.via == VIA_RADIO ? "radio" : "internet");
-      }
-    } else if (m.kind == MSG_GOT_IT && sendState == SEND_PENDING && m.seq == sendingSeq) {
-      sendState = SEND_DELIVERED;
-      sendStateMs = now;
-      Serial.printf("Delivered (confirmed by %s)\n", in.via == VIA_RADIO ? "radio" : "internet");
-    }
+  Event e;
+  while (xQueueReceive(inbox, &e, 0)) {
+    if (handleEvent(e, now)) gotHeart = true;
   }
 
   if (sendState == SEND_PENDING && now - lastTryMs >= RETRY_MS) {
     if (sendTries >= MAX_TRIES) {
-      sendState = SEND_FAILED;
+      if (sendAcked == 0) sendState = SEND_FAILED;
+      else if (sendAcked < sendExpected) sendState = SEND_PARTIAL;
+      else sendState = SEND_DELIVERED;
       sendStateMs = now;
     } else {
-      sendRadio(MSG_HEART, sendingSeq);
-      if (sendTries % 4 == 0) sendInternet(MSG_HEART, sendingSeq);   // once a second is plenty
+      sendRadio(MSG_HEART, nullptr, sendingSeq);
+      if (sendTries % 4 == 0) sendInternet(MSG_HEART, nullptr, sendingSeq);   // once a second is plenty
       sendTries++;
       lastTryMs = now;
     }
@@ -563,21 +1116,157 @@ bool linkUpdate(unsigned long now) {
   static unsigned long lastHello = 0;
   if (now - lastHello >= HELLO_EVERY_MS) {
     lastHello = now;
-    sendRadio(MSG_HELLO, 0);
+    sendRadio(MSG_HELLO, nullptr, 0);
   }
 
-  // The server keeps the last "online"/"offline" it was told. If a board's old
-  // connection drops (say, leaving home for a phone hotspot), the server may
-  // record "offline" for it after its new connection said "online". Saying
+  // The server keeps the last "online"/"offline" it was told. If a device's
+  // old connection drops (say, leaving home for a phone hotspot), the server
+  // may record "offline" after the new connection said "online". Saying
   // "online" again every 30 s puts that right.
   static unsigned long lastAnnounce = 0;
   if (mqtt && mqttConnected && now - lastAnnounce >= ANNOUNCE_EVERY_MS) {
     lastAnnounce = now;
-    esp_mqtt_client_enqueue(mqtt, myStatusTopic, "online", 6, 1, 1, true);
+    esp_mqtt_client_enqueue(mqtt, myStatusTopic, statusOnline, strlen(statusOnline), 1, 1, true);
   }
   return gotHeart;
 }
 // ==== LINK END ====
+
+// ==== PORTAL START (keep identical in heart_link_stick and heart_link_amoled) ====
+// The Wi-Fi setup page, for whoever owns the device (say, a gift). The device
+// starts its own Wi-Fi network, "HeartLink-XXXX", protected by a password
+// shown on its screen. Joining it on a phone opens a page to choose the home
+// Wi-Fi network and enter its password.
+// It opens by itself when a set-up device knows no Wi-Fi network yet, and
+// when BOOT is held for 5 seconds. It closes after 10 minutes.
+
+WebServer *web = nullptr;
+DNSServer *dns = nullptr;
+char apName[20] = "";
+char apPass[9] = "";
+unsigned long portalUntil = 0;
+const unsigned long PORTAL_OPEN_MS = 10UL * 60 * 1000;
+
+String htmlEscape(const char *s) {
+  String out;
+  for (; *s; s++) {
+    switch (*s) {
+      case '&': out += "&amp;"; break;
+      case '<': out += "&lt;"; break;
+      case '>': out += "&gt;"; break;
+      case '"': out += "&quot;"; break;
+      case '\'': out += "&#39;"; break;
+      default: out += *s;
+    }
+  }
+  return out;
+}
+
+const char PORTAL_STYLE[] =
+  "<meta name=viewport content='width=device-width,initial-scale=1'>"
+  "<style>body{font-family:system-ui,sans-serif;max-width:28em;margin:1.5em auto;padding:0 1em;color:#222}"
+  "h1{color:#d3264a;font-size:1.4em}label{display:block;margin:.8em 0 .3em;font-weight:600}"
+  "input{width:100%;box-sizing:border-box;padding:.6em;font-size:1em;border:1px solid #bbb;border-radius:8px}"
+  "button{margin-top:1em;padding:.7em 1.2em;font-size:1em;border:0;border-radius:8px;background:#d3264a;color:#fff}"
+  ".net{display:block;width:100%;text-align:left;background:#f2f0f5;color:#222;margin:.3em 0}"
+  ".muted{color:#666;font-size:.9em}</style>";
+
+void portalSendPage(const String &body) {
+  web->send(200, "text/html; charset=utf-8",
+            String("<!doctype html><title>Heart Link Wi-Fi</title>") + PORTAL_STYLE + body);
+}
+
+void portalHandleRoot() {
+  String body = "<h1>&#9829; Heart Link Wi-Fi setup</h1>";
+  body += "<p>Choose your home Wi-Fi network for <b>" + htmlEscape(cfg.name) + "</b>. 2.4 GHz networks only.</p>";
+  int found = WiFi.scanComplete();
+  if (found > 0) {
+    body += "<p class=muted>Networks nearby (tap one):</p>";
+    String listed = "\n";
+    for (int i = 0; i < found && i < 15; i++) {
+      String ssid = WiFi.SSID(i);
+      if (!ssid.length() || listed.indexOf("\n" + ssid + "\n") >= 0) continue;
+      listed += ssid + "\n";
+      String safe = htmlEscape(ssid.c_str());
+      body += "<button type=button class=net onclick=\"document.getElementById('s').value=this.dataset.s\" data-s=\"" +
+              safe + "\">" + safe + "</button>";
+    }
+  } else {
+    body += "<p class=muted>Looking for networks... reload this page in a few seconds to see them.</p>";
+  }
+  body += "<form method=post action=/save><label for=s>Network name</label><input id=s name=s maxlength=32 required>"
+          "<label for=p>Password</label><input id=p name=p type=password maxlength=63>"
+          "<button>Save and connect</button></form>";
+  if (cfg.wifiCount) {
+    body += "<p class=muted>Already saved: ";
+    for (int i = 0; i < cfg.wifiCount; i++) {
+      if (i) body += ", ";
+      body += htmlEscape(cfg.wifi[i].ssid);
+    }
+    body += "</p><form method=post action=/forget><button style='background:#666'>Forget saved networks</button></form>";
+  }
+  portalSendPage(body);
+}
+
+void portalHandleSave() {
+  String ssid = web->arg("s"), pass = web->arg("p");
+  ssid.trim();
+  if (!ssid.length() || ssid.length() > 32 || pass.length() > 63) {
+    portalSendPage("<h1>Hmm</h1><p>That network name doesn't look right. <a href=/>Try again</a>.</p>");
+    return;
+  }
+  rememberWifi(ssid.c_str(), pass.c_str());
+  portalSendPage("<h1>Saved &#9829;</h1><p>" + htmlEscape(cfg.name) + " is restarting and will join <b>" +
+                 htmlEscape(ssid.c_str()) + "</b>. You can close this page.</p>");
+  restartAtMs = millis() + 2000;
+}
+
+void portalHandleForget() {
+  cfg.wifiCount = 0;
+  saveWifiList();
+  web->sendHeader("Location", "/", true);
+  web->send(303, "text/plain", "");
+}
+
+void portalRedirect() {
+  // Phones check for a captive portal with all sorts of addresses: send them all here
+  web->sendHeader("Location", "http://192.168.4.1/", true);
+  web->send(302, "text/plain", "");
+}
+
+void portalStart(unsigned long now) {
+  if (!cfg.ok || portalActive) return;
+  snprintf(apName, sizeof apName, "HeartLink-%c%c%c%c", toupper(myId[10]), toupper(myId[11]), toupper(myId[12]), toupper(myId[13]));
+  uint32_t h = 2166136261u;   // the password: 8 digits made from the device id (FNV-1a hash)
+  for (const char *c = myId; *c; c++) h = (h ^ (uint8_t)*c) * 16777619u;
+  snprintf(apPass, sizeof apPass, "%08lu", (unsigned long)(h % 100000000UL));
+  portalActive = true;
+  portalUntil = now + PORTAL_OPEN_MS;
+  int channel = WiFi.status() == WL_CONNECTED ? WiFi.channel() : LINK_CHANNEL;
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(apName, apPass, channel);
+  WiFi.scanNetworks(true);    // look for networks in the background, for the page's list
+  dns = new DNSServer();
+  dns->start(53, "*", WiFi.softAPIP());
+  web = new WebServer(80);
+  web->on("/", HTTP_GET, portalHandleRoot);
+  web->on("/save", HTTP_POST, portalHandleSave);
+  web->on("/forget", HTTP_POST, portalHandleForget);
+  web->onNotFound(portalRedirect);
+  web->begin();
+  Serial.printf("Wi-Fi setup: join %s (password %s), then open http://192.168.4.1\n", apName, apPass);
+}
+
+void portalPoll(unsigned long now) {
+  if (!portalActive) return;
+  dns->processNextRequest();
+  web->handleClient();
+  if ((long)(now - portalUntil) >= 0 && !restartAtMs) {
+    Serial.println("Wi-Fi setup closed");
+    restartAtMs = now + 100;   // a restart puts the radio back exactly as it was
+  }
+}
+// ==== PORTAL END ====
 
 // ---- Board start-up: IO expander, touch chip, screen ----
 
@@ -772,6 +1461,11 @@ int sendX = 0, sendY = 0;       // and where: the tap, or the middle of the hear
 bool everBeat = false, everSent = false, fingerDown = false;
 bool lastButton = false;
 unsigned long buttonChangedMs = 0;
+unsigned long pressStartMs = 0;   // when BOOT went down
+bool pressWoke = false;           // that press only woke the screen
+bool pressUsed = false;           // that press opened Wi-Fi setup
+const unsigned long SHORT_PRESS_MS = 1000;      // shorter than this: send a heart
+const unsigned long HOLD_FOR_SETUP_MS = 5000;   // hold this long: Wi-Fi setup
 unsigned long lastActivity = 0;
 int sent = 0, received = 0;
 uint8_t brightness = 0;
@@ -822,7 +1516,7 @@ void spawnSparks(int x, int y, unsigned long now) {
 void sendFrom(int x, int y, unsigned long now, const char *how) {
   bool wasOff = brightness == 0;
   wake(now);
-  if (wasOff) return;
+  if (wasOff || !cfg.ok || portalActive) return;
   sendHeart(now);
   sent++;
   everSent = true;
@@ -834,6 +1528,7 @@ void sendFrom(int x, int y, unsigned long now, const char *how) {
 }
 
 void setup() {
+  Serial.setRxBufferSize(8192);   // room for the settings the admin panel sends
   Serial.begin(115200);
   pinMode(BOOT_BTN, INPUT_PULLUP);
 
@@ -858,13 +1553,17 @@ void setup() {
   if (chimeBegin()) Serial.println("Speaker ready");
   else Serial.println(CHIME_VOLUME > 0 ? "Speaker failed to start: no chime" : "Chime turned off");
 
-  if (!linkBegin()) Serial.println("ESP-NOW failed to start");
-  Serial.printf("Heart Link (AMOLED) ready on channel %d, link code %lu\n",
-                LINK_CHANNEL, (unsigned long)LINK_CODE);
+  identityBegin();
+  if (cfg.ok) {
+    if (!linkBegin()) Serial.println("ESP-NOW failed to start");
+    if (cfg.wifiCount == 0) portalStart(millis());   // no Wi-Fi yet: open the setup page
+  }
 }
 
 void loop() {
   unsigned long now = millis();
+  provisioningPoll(now);   // the admin panel, over USB
+  portalPoll(now);         // the Wi-Fi setup page, when it's open
 
   if (linkUpdate(now)) {
     received++;
@@ -872,7 +1571,6 @@ void loop() {
     everBeat = true;
     wake(now);
     playChime();
-    Serial.printf("Heart received (%d so far)\n", received);
   }
 
   // A tap (finger going down) sends a heart
@@ -889,14 +1587,28 @@ void loop() {
     fingerDown = down;
   }
 
-  // So does a press of the BOOT button (ignoring contact bounce)
+  // BOOT: a short press sends a heart; holding it for 5 s opens Wi-Fi setup
   bool pressed = digitalRead(BOOT_BTN) == LOW;
-  if (pressed != lastButton && now - buttonChangedMs > 40) {
+  if (pressed != lastButton && now - buttonChangedMs > 40) {   // (ignoring contact bounce)
     lastButton = pressed;
     buttonChangedMs = now;
-    if (pressed) sendFrom(HEART_X, HEART_Y, now, "BOOT button");
+    if (pressed) {
+      pressStartMs = now;
+      pressWoke = brightness == 0;   // a press on a dark screen only wakes it
+      pressUsed = false;
+      wake(now);
+    } else if (!pressWoke && !pressUsed && now - pressStartMs < SHORT_PRESS_MS) {
+      sendFrom(HEART_X, HEART_Y, now, "BOOT button");
+    }
   }
+  if (lastButton && !pressUsed && cfg.ok && now - pressStartMs >= HOLD_FOR_SETUP_MS) {
+    pressUsed = true;
+    portalStart(now);
+  }
+  bool holding = lastButton && !pressUsed && cfg.ok && now - pressStartMs >= SHORT_PRESS_MS;
 
+  // Keep the screen on while it shows Wi-Fi setup instructions
+  if (portalActive || holding) wake(now);
   if (now - lastActivity > OFF_AFTER_MS) setBrightness(0);
   else if (now - lastActivity > DIM_AFTER_MS) setBrightness(DIM);
 
@@ -904,10 +1616,20 @@ void loop() {
   lastFrame = now;
   if (brightness == 0) return;   // screen off: nothing to draw
 
-  View v;
+  View v = {};
   v.now = now;
+  v.mode = !cfg.ok ? MODE_UNSET : portalActive ? MODE_SETUP : MODE_RUN;
+  v.deviceId = myId;
+  v.apName = apName;
+  v.apPass = apPass;
+  LinkSummary group = linkSummary(now);
   v.link = linkStatus(now);
+  v.others = group.total;
+  v.nearby = group.nearby;
+  v.reachable = group.reachable;
+  v.onlyName = group.onlyName;
   v.beating = everBeat && now - beatStart < BEAT_SHOW_MS;
+  v.fromName = lastFromName;
   unsigned long sinceSend = now - lastSendMs;
   float sentPulse = everSent && sinceSend < TAP_BEAT_MS ? sendBeat(sinceSend) : 0;
   v.beat = max(v.beating ? heartbeat(now - beatStart) : 0.0f, sentPulse);
@@ -919,10 +1641,15 @@ void loop() {
   v.showText = ((now - beatStart) / BLINK_MS) % 2 == 0;
   v.sent = sent;
   v.received = received;
+  v.acked = sendAcked;
+  v.expected = sendExpected;
+  bool showResult = now - sendStateMs < RESULT_SHOW_MS;
   v.footer = FOOT_HINT;
-  if (sendState == SEND_PENDING) v.footer = FOOT_SENDING;
-  else if (now - sendStateMs < RESULT_SHOW_MS && sendState == SEND_DELIVERED) v.footer = FOOT_DELIVERED;
-  else if (now - sendStateMs < RESULT_SHOW_MS && sendState == SEND_FAILED) v.footer = FOOT_FAILED;
+  if (holding) v.footer = FOOT_HOLD;
+  else if (sendState == SEND_PENDING) v.footer = FOOT_SENDING;
+  else if (showResult && sendState == SEND_DELIVERED) v.footer = FOOT_DELIVERED;
+  else if (showResult && sendState == SEND_PARTIAL) v.footer = FOOT_PARTIAL;
+  else if (showResult && sendState == SEND_FAILED) v.footer = FOOT_FAILED;
   // AMOLED pixels that show the same thing for hours can leave a faint ghost
   // ("burn-in"). Moving everything by a pixel or two every minute avoids that.
   unsigned long minute = now / 60000;

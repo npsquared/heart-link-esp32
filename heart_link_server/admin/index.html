@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Heart Link Admin</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="logo" aria-hidden="true">&#9829;</span> Heart Link Admin</div>
+    <div class="conn" id="conn"><span class="dot"></span><span id="connText">Connecting&hellip;</span></div>
+  </header>
+
+  <main class="layout">
+    <section class="groups-pane">
+      <div class="pane-head">
+        <h1>Groups</h1>
+        <button class="primary" id="newGroupBtn" disabled>New group</button>
+      </div>
+      <p class="hint">A group is a set of devices that send hearts to each other, and only to each other. Each group
+        has its own secret key. Add a device by plugging it into this PC with a USB cable.</p>
+      <div id="groups" class="groups"><p class="empty">Loading&hellip;</p></div>
+    </section>
+
+    <aside class="log-pane">
+      <div class="pane-head">
+        <h2>Activity</h2>
+        <button class="ghost small" id="clearLogBtn">Clear</button>
+      </div>
+      <ol id="log" class="log"></ol>
+    </aside>
+  </main>
+
+  <!-- New group -->
+  <dialog id="groupDialog">
+    <form method="dialog" id="groupForm">
+      <h2>New group</h2>
+      <label>Group name
+        <input id="groupName" required maxlength="40" placeholder="e.g. Sam &amp; Alex">
+      </label>
+      <p class="hint">A new secret key is made for the group. Devices in other groups can't see or send its hearts.</p>
+      <div class="actions">
+        <button type="button" class="ghost" data-close>Cancel</button>
+        <button class="primary" id="groupCreate" value="create">Create group</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Add / set up a device over USB -->
+  <dialog id="deviceDialog">
+    <div class="wizard">
+      <h2>Add a device to <span id="wizGroupName"></span></h2>
+
+      <ol class="steps">
+        <li id="stepConnect" class="step current">
+          <h3>1. Connect the device</h3>
+          <p>Plug the device into this PC with a USB cable. Close the Arduino IDE's Serial Monitor if it's open,
+            then choose the device's port.</p>
+          <p class="warn" id="serialUnsupported" hidden>This browser can't talk to USB devices. Open this page in
+            Microsoft Edge or Google Chrome.</p>
+          <button class="primary" id="connectBtn">Choose USB port</button>
+          <p class="status" id="connectStatus"></p>
+        </li>
+
+        <li id="stepDetails" class="step">
+          <h3>2. Name it</h3>
+          <dl class="devinfo" id="devInfo"></dl>
+          <label>Name shown on the other devices (up to 15 letters)
+            <input id="devName" maxlength="15" pattern="[ -~]{1,15}" placeholder="e.g. Sam">
+          </label>
+          <details>
+            <summary>Wi-Fi networks to preload (optional)</summary>
+            <p class="hint">For devices you keep, add your Wi-Fi here. For a gift, leave this empty: the device opens
+              its own Wi-Fi setup page so the new owner can enter theirs. Existing networks on the device are kept
+              when this is empty.</p>
+            <div id="wifiRows"></div>
+            <button type="button" class="ghost small" id="addWifiBtn">Add a network</button>
+          </details>
+          <details>
+            <summary>Server address (advanced)</summary>
+            <p class="hint">Leave this as it is. Only change it for a device on this PC's home network that can't reach
+              the server by its internet name: then use this PC's local address, e.g. 192.168.1.20.</p>
+            <label>Server address for this device
+              <input id="devHost" maxlength="63">
+            </label>
+          </details>
+        </li>
+
+        <li id="stepSetup" class="step">
+          <h3>3. Set it up</h3>
+          <ul class="progress" id="progress"></ul>
+        </li>
+      </ol>
+
+      <div class="actions">
+        <button type="button" class="ghost" id="wizCancel">Close</button>
+        <button type="button" class="primary" id="setupBtn" disabled>Set up device</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Confirm -->
+  <dialog id="confirmDialog">
+    <form method="dialog">
+      <h2 id="confirmTitle"></h2>
+      <p id="confirmText"></p>
+      <div class="actions">
+        <button class="ghost" value="cancel">Cancel</button>
+        <button class="danger" value="ok" id="confirmOk">Delete</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="vendor/mqtt-5.10.4.min.js"></script>
+  <script src="protocol.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

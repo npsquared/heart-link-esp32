@@ -1,5 +1,5 @@
 <#
-  Heart Link server set-up for Windows (Mosquitto MQTT broker).
+  Heart Link server set-up for Windows (Mosquitto MQTT broker), version 2: groups.
 
   Run it in PowerShell "as Administrator", from this folder:
       powershell -ExecutionPolicy Bypass -File .\setup-server.ps1 -HostName yourname.duckdns.org
@@ -7,34 +7,35 @@
   What it does (safe to run again, see below):
     1. Makes a private certificate authority and a server certificate
        (in C:\ProgramData\HeartLink, readable only by administrators).
-    2. Makes a long random password for the boards, and Mosquitto's password and
-       access files: the boards may only use topics under heartlink/.
+    2. Makes the password for Mosquitto's "admin" account, which the admin panel uses.
     3. Writes Mosquitto's config (the original is kept as mosquitto.conf.original):
-       encrypted port 8883 only, no anonymous access.
+       - groups, devices and their passwords are kept by Mosquitto's dynamic-security
+         plugin, in C:\ProgramData\HeartLink\dynamic-security.json; you manage them in
+         the admin panel (admin-panel.ps1)
+       - devices connect on port 8883, encrypted, no anonymous access
+       - the admin panel connects on port 8884, from this PC only
     4. Opens TCP port 8883 in Windows Firewall, and restarts the Mosquitto service.
-    5. Writes secrets.h for heart_link_stick and heart_link_amoled, asking you for
-       your Wi-Fi networks. Existing secrets.h files are left alone unless you add -Force.
+    5. Saves the server's address for the admin panel (server.json).
     6. With -UPnP: asks your router to forward port 8883 to this PC (as Plex does
        for its own port), and adds a scheduled task that asks again every 30 minutes.
        Without -UPnP, forward the port in your router's settings yourself.
 
-  Running it again keeps the certificate authority and the password, so boards
-  that are already set up keep working. -NewCertificateAuthority starts over
-  (then upload both sketches again with their new secrets.h).
+  Running it again keeps the certificate authority, the admin password and all
+  groups and devices. -NewCertificateAuthority makes a new certificate authority:
+  then set up every device again in the admin panel.
 
-  Needs: Mosquitto for Windows (https://mosquitto.org/download/) and
+  Needs: Mosquitto 2.x for Windows (https://mosquitto.org/download/) and
   Git for Windows, which includes the openssl tool.
 #>
 param(
   [Parameter(Mandatory = $true)][string]$HostName,   # your dynamic DNS name, e.g. yourname.duckdns.org
   [int]$Port = 8883,
+  [int]$WsPort = 8884,    # the admin panel's local-only websocket port
   [switch]$NewCertificateAuthority,
-  [switch]$Force,
   [switch]$UPnP   # ask the router to forward the port, instead of setting it up by hand
 )
 
 $ErrorActionPreference = 'Stop'
-$User = 'heartlink'
 $DataDir = Join-Path $env:ProgramData 'HeartLink'
 $MosquittoDir = Join-Path $env:ProgramFiles 'mosquitto'
 
@@ -47,9 +48,12 @@ $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 if (-not $admin) { Fail 'Please run PowerShell as Administrator (right-click > Run as administrator).' }
 
 $mosquittoExe = Join-Path $MosquittoDir 'mosquitto.exe'
-$passwdExe = Join-Path $MosquittoDir 'mosquitto_passwd.exe'
-if (-not (Test-Path $mosquittoExe) -or -not (Test-Path $passwdExe)) {
+$dynsecDll = Join-Path $MosquittoDir 'mosquitto_dynamic_security.dll'
+if (-not (Test-Path $mosquittoExe)) {
   Fail "Mosquitto isn't installed in $MosquittoDir. Install it from https://mosquitto.org/download/ (Windows 64-bit), then run this again."
+}
+if (-not (Test-Path $dynsecDll)) {
+  Fail "$dynsecDll is missing. Install a current Mosquitto 2.x from https://mosquitto.org/download/, then run this again."
 }
 
 $openssl = (Get-Command openssl -ErrorAction SilentlyContinue).Source
@@ -82,7 +86,7 @@ if ($NewCertificateAuthority -or -not (Test-Path $caKey) -or -not (Test-Path $ca
   Write-Host 'Making a new certificate authority (valid 20 years)'
   OpenSsl req -x509 -new -nodes -newkey rsa:2048 -sha256 -days 7300 -keyout $caKey -out $caCrt `
     -subj '/CN=Heart Link CA' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign'
-  $Force = $true   # the boards need the new authority, so their secrets.h must be rewritten
+  Write-Host 'Devices set up before now no longer trust this server: set each one up again in the admin panel.' -ForegroundColor Yellow
 } else {
   Write-Host 'Keeping the existing certificate authority'
 }
@@ -99,38 +103,33 @@ OpenSsl req -new -nodes -newkey rsa:2048 -sha256 -keyout $serverKey -out $server
 OpenSsl x509 -req -in $serverCsr -CA $caCrt -CAkey $caKey -CAcreateserial -sha256 -days 3650 -out $serverCrt -extfile $extFile
 Remove-Item $serverCsr, $extFile -ErrorAction SilentlyContinue
 
-# ---- 2. Password and access ---------------------------------------------------
-Step 'Password and access'
-$passwordFile = Join-Path $DataDir 'board-password.txt'
-if ((Test-Path $passwordFile) -and -not $NewCertificateAuthority) {
-  $password = (Get-Content $passwordFile -Raw).Trim()
-  Write-Host 'Keeping the existing board password'
+# ---- 2. Admin account ---------------------------------------------------------
+Step 'Admin account'
+# Mosquitto's dynamic-security plugin creates its database (dynamic-security.json)
+# on first start, with an "admin" account using the password in this file.
+$adminPasswordFile = Join-Path $DataDir 'dynsec-admin-password.txt'
+$dynsecFile = Join-Path $DataDir 'dynamic-security.json'
+$logFile = Join-Path $DataDir 'mosquitto.log'
+if (Test-Path $adminPasswordFile) {
+  Write-Host 'Keeping the existing admin password'
 } else {
   $alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
   $bytes = New-Object byte[] 24
-  $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-  $rng.GetBytes($bytes)
-  $password = -join ($bytes | ForEach-Object { $alphabet[$_ % $alphabet.Length] })
-  Set-Content -Path $passwordFile -Value $password -Encoding Ascii
-  Write-Host 'Made a new random board password'
+  [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+  $adminPassword = -join ($bytes | ForEach-Object { $alphabet[$_ % $alphabet.Length] })
+  [System.IO.File]::WriteAllText($adminPasswordFile, $adminPassword, (New-Object System.Text.UTF8Encoding $false))
+  if (Test-Path $dynsecFile) {
+    Write-Host "Note: $dynsecFile already exists, so it keeps its own admin password." -ForegroundColor Yellow
+  } else {
+    Write-Host 'Made a new random admin password'
+  }
 }
+if (Test-Path $dynsecFile) { Write-Host 'Keeping the existing groups and devices' }
 
-$mosquittoPasswords = Join-Path $DataDir 'passwords.txt'
-Remove-Item $mosquittoPasswords -ErrorAction SilentlyContinue
-& $passwdExe -c -b $mosquittoPasswords $User $password
-if ($LASTEXITCODE -ne 0) { Fail 'mosquitto_passwd failed' }
-# mosquitto_passwd makes the file readable only by the account that ran it (you),
-# but the service runs as SYSTEM. Give it this folder's permissions instead
-# (Administrators and SYSTEM).
-& icacls $mosquittoPasswords /reset | Out-Null
-if ($LASTEXITCODE -ne 0) { Fail "Could not set the permissions of $mosquittoPasswords" }
-
-$aclFile = Join-Path $DataDir 'acl.txt'
-$logFile = Join-Path $DataDir 'mosquitto.log'
-Set-Content -Path $aclFile -Encoding Ascii -Value @(
-  "user $User",
-  'topic readwrite heartlink/#'
-)
+# Version 1 used one shared board password and an access file; not used any more
+foreach ($old in @('passwords.txt', 'acl.txt', 'board-password.txt')) {
+  Remove-Item (Join-Path $DataDir $old) -ErrorAction SilentlyContinue
+}
 
 # ---- 3. Mosquitto config ------------------------------------------------------
 Step 'Mosquitto config'
@@ -138,17 +137,25 @@ $conf = Join-Path $MosquittoDir 'mosquitto.conf'
 $confOriginal = Join-Path $MosquittoDir 'mosquitto.conf.original'
 if ((Test-Path $conf) -and -not (Test-Path $confOriginal)) { Copy-Item $conf $confOriginal }
 Set-Content -Path $conf -Encoding Ascii -Value @(
-  '# Heart Link (written by heart_link_server\setup-server.ps1)',
+  '# Heart Link v2 (written by heart_link_server\setup-server.ps1)',
   "# The original config is in mosquitto.conf.original",
   'allow_anonymous false',
-  "password_file $mosquittoPasswords",
-  "acl_file $aclFile",
   '',
+  '# Groups, devices and passwords: managed in the admin panel (admin-panel.ps1)',
+  "plugin $dynsecDll",
+  "plugin_opt_config_file $dynsecFile",
+  "plugin_opt_password_init_file $adminPasswordFile",
+  '',
+  '# Devices: encrypted, from anywhere',
   "listener $Port",
   "cafile $caCrt",
   "certfile $serverCrt",
   "keyfile $serverKey",
   'tls_version tlsv1.2',
+  '',
+  '# The admin panel: from this PC only',
+  "listener $WsPort 127.0.0.1",
+  'protocol websockets',
   '',
   '# What happens (logins, errors) is logged here',
   "log_dest file $logFile"
@@ -196,58 +203,19 @@ Start-Sleep -Seconds 4
 if ((Get-Service -Name mosquitto).Status -ne 'Running') {
   Fail ("The Mosquitto service didn't stay running. Its log says why:  Get-Content '$logFile' -Tail 20")
 }
-if (-not (Test-NetConnection -ComputerName localhost -Port $Port -InformationLevel Quiet -WarningAction SilentlyContinue)) {
-  Fail "Mosquitto is running but not listening on port $Port. To see why, stop the service and run:  & '$mosquittoExe' -c '$conf' -v"
-}
-Write-Host "Mosquitto is running and listening on port $Port"
-
-# ---- 5. secrets.h for the boards ----------------------------------------------
-Step 'secrets.h for the boards'
-function CString($text) { return $text.Replace('\', '\\').Replace('"', '\"') }
-
-$sketchRoot = Split-Path $PSScriptRoot -Parent
-$targets = @('heart_link_stick', 'heart_link_amoled') | ForEach-Object { Join-Path (Join-Path $sketchRoot $_) 'secrets.h' }
-$toWrite = @($targets | Where-Object { $Force -or -not (Test-Path $_) })
-
-if ($toWrite.Count -eq 0) {
-  Write-Host 'Both boards already have a secrets.h, so they were left alone (add -Force to replace them).'
-} else {
-  Write-Host 'Which Wi-Fi networks may the boards use? List both homes (2.4 GHz networks only).'
-  $networks = @()
-  while ($true) {
-    $ssid = Read-Host 'Wi-Fi network name (just press Enter when done)'
-    if ([string]::IsNullOrWhiteSpace($ssid)) { if ($networks.Count -gt 0) { break } else { continue } }
-    $wifiPassword = Read-Host "Password for $ssid"
-    $networks += "  {`"$(CString $ssid)`", `"$(CString $wifiPassword)`"},"
-  }
-  $ca = (Get-Content $caCrt -Raw).Trim()
-  $lines = @(
-    '// Heart Link internet settings, written by heart_link_server\setup-server.ps1.',
-    '// Ignored by git, so your passwords stay out of the repo.',
-    '',
-    '// Wi-Fi networks this board may join (it picks the strongest it can see)',
-    'const WifiNetwork WIFI_NETWORKS[] = {'
-  ) + $networks + @(
-    '};',
-    '',
-    '// Your Mosquitto server. If the board at home can''t reach it by this name,',
-    '// put the server''s local address here instead, e.g. "192.168.1.20".',
-    "#define MQTT_HOST     `"$HostName`"",
-    "#define MQTT_PORT     $Port",
-    "#define MQTT_USER     `"$User`"",
-    "#define MQTT_PASSWORD `"$password`"",
-    '',
-    '// Your server''s certificate authority: lets the board check it''s really your server',
-    "const char MQTT_CA_CERT[] = R`"($ca",
-    ')";'
-  )
-  $text = ($lines -join "`n") + "`n"
-  foreach ($target in $toWrite) {
-    if (-not (Test-Path (Split-Path $target -Parent))) { Write-Host "Skipping $target (folder not found)"; continue }
-    [System.IO.File]::WriteAllText($target, $text, (New-Object System.Text.UTF8Encoding $false))
-    Write-Host "Wrote $target"
+foreach ($p in @($Port, $WsPort)) {
+  if (-not (Test-NetConnection -ComputerName 127.0.0.1 -Port $p -InformationLevel Quiet -WarningAction SilentlyContinue)) {
+    Fail "Mosquitto is running but not listening on port $p. Its log says why:  Get-Content '$logFile' -Tail 20"
   }
 }
+Write-Host "Mosquitto is running: devices on port $Port, admin panel on port $WsPort (this PC only)"
+
+# ---- 5. Settings for the admin panel -------------------------------------------
+Step 'Settings for the admin panel'
+$serverFile = Join-Path $DataDir 'server.json'
+[System.IO.File]::WriteAllText($serverFile, (@{ host = $HostName; port = $Port; wsPort = $WsPort } | ConvertTo-Json),
+  (New-Object System.Text.UTF8Encoding $false))
+Write-Host "Wrote $serverFile"
 
 # ---- 6. Router port forward by UPnP (optional) ------------------------------
 $forwarded = $false
@@ -290,10 +258,12 @@ if ($UPnP) {
 }
 
 Step 'Done'
-Write-Host "Server: ${HostName}:$Port   user: $User"
-if ($forwarded) {
-  Write-Host 'Next: upload both sketches.'
-} else {
-  Write-Host "Next: forward TCP port $Port on your router to this PC (or run this again with -UPnP), then upload both sketches."
+Write-Host "Server: ${HostName}:$Port"
+if (-not $forwarded) {
+  Write-Host "Make sure TCP port $Port is forwarded on your router to this PC (or run this again with -UPnP)."
 }
+Write-Host 'Next: open the admin panel to create groups and set up devices:'
+Write-Host '    powershell -ExecutionPolicy Bypass -File .\admin-panel.ps1'
+Write-Host 'Devices still on version 1 firmware can no longer connect: upload the new sketches and set them up in the panel.'
+
 Write-Host 'See heart_link_server\README.md for the details.'
