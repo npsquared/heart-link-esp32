@@ -87,6 +87,7 @@ code, .mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; f
 .state.online .dot { background: var(--good); }
 .state.offline .dot { background: var(--off); }
 .state.never .dot { background: transparent; border: 1.5px dashed var(--off); }
+.state.invite .dot { background: transparent; border: 1.5px dashed var(--accent); }
 .no-members { color: var(--muted); padding: 12px 8px 4px; }
 
 button {
@@ -135,6 +136,35 @@ input {
 details { margin: 8px 0; }
 summary { cursor: pointer; color: var(--muted); }
 .wifi-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; margin: 6px 0; }
+.invite-row { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin: 6px 0; }
+
+/* Gift cards: printed in black on white whatever the theme */
+.gift-dialog { width: min(760px, calc(100vw - 32px)); }
+.gift-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.gift-card {
+  background: #fff; color: #1d1b22; border: 1.5px dashed #c9c4d2; border-radius: 12px; padding: 16px;
+  break-inside: avoid;
+}
+.gift-head { font-weight: 700; font-size: 17px; }
+.gift-head .logo { color: #d3264a; }
+.gift-for { margin: 4px 0 8px; font-weight: 600; }
+.gift-for span { font-weight: 400; color: #6b6775; }
+.gift-card ol { margin: 0; padding-left: 20px; font-size: 13.5px; }
+.gift-card li { margin: 3px 0; }
+.gift-code {
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 24px; font-weight: 700;
+  letter-spacing: .08em; text-align: center; margin: 10px 0; padding: 8px; border-radius: 8px; background: #f6f5f8;
+}
+.gift-foot { margin: 0; font-size: 12.5px; color: #6b6775; }
+
+@media print {
+  body { background: #fff; }
+  body > *:not(#giftDialog) { display: none !important; }
+  #giftDialog { position: static; border: 0; box-shadow: none; padding: 0; width: auto; max-width: none; background: #fff; }
+  #giftDialog::backdrop { background: none; }
+  .no-print { display: none !important; }
+  .gift-cards { grid-template-columns: 1fr 1fr; }
+}
 .progress { list-style: none; padding: 0; margin: 6px 0; display: grid; gap: 4px; }
 .progress li::before { content: "\2022  "; color: var(--muted); }
 .progress li.ok::before { content: "\2713  "; color: var(--good); }

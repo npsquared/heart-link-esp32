@@ -43,6 +43,8 @@ $config = [ordered]@{
   adminUser     = 'admin'
   adminPassword = (Get-Content $passwordFile -Raw).Trim()
   ca            = (Get-Content $caFile -Raw).Trim() + "`n"
+  enrollUser    = $server.enrollUser
+  enrollPassword = $server.enrollPassword
 } | ConvertTo-Json -Compress
 $configBytes = [System.Text.Encoding]::UTF8.GetBytes($config)
 

@@ -15,7 +15,9 @@
        - devices connect on port 8883, encrypted, no anonymous access
        - the admin panel connects on port 8884, from this PC only
     4. Opens TCP port 8883 in Windows Firewall, and restarts the Mosquitto service.
-    5. Saves the server's address for the admin panel (server.json).
+    5. Saves the server's address for the admin panel (server.json), and for the
+       sketches (heartlink_server.h in each sketch folder, which git ignores), so a
+       device can join with an invite code instead of being plugged into this PC.
     6. With -UPnP: asks your router to forward port 8883 to this PC (as Plex does
        for its own port), and adds a scheduled task that asks again every 30 minutes.
        Without -UPnP, forward the port in your router's settings yourself.
@@ -126,6 +128,19 @@ if (Test-Path $adminPasswordFile) {
 }
 if (Test-Path $dynsecFile) { Write-Host 'Keeping the existing groups and devices' }
 
+# The login devices use to collect their settings with an invite code. It can only
+# read the one topic named after the code; the admin panel creates the account.
+$enrollPasswordFile = Join-Path $DataDir 'enroll-password.txt'
+if (Test-Path $enrollPasswordFile) {
+  $enrollPassword = (Get-Content $enrollPasswordFile -Raw).Trim()
+} else {
+  $alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
+  $bytes = New-Object byte[] 24
+  [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+  $enrollPassword = -join ($bytes | ForEach-Object { $alphabet[$_ % $alphabet.Length] })
+  [System.IO.File]::WriteAllText($enrollPasswordFile, $enrollPassword, (New-Object System.Text.UTF8Encoding $false))
+}
+
 # Version 1 used one shared board password and an access file; not used any more
 foreach ($old in @('passwords.txt', 'acl.txt', 'board-password.txt')) {
   Remove-Item (Join-Path $DataDir $old) -ErrorAction SilentlyContinue
@@ -210,12 +225,35 @@ foreach ($p in @($Port, $WsPort)) {
 }
 Write-Host "Mosquitto is running: devices on port $Port, admin panel on port $WsPort (this PC only)"
 
-# ---- 5. Settings for the admin panel -------------------------------------------
-Step 'Settings for the admin panel'
+# ---- 5. Settings for the admin panel and the sketches -------------------------
+Step 'Settings for the admin panel and the sketches'
+$utf8 = New-Object System.Text.UTF8Encoding $false
 $serverFile = Join-Path $DataDir 'server.json'
-[System.IO.File]::WriteAllText($serverFile, (@{ host = $HostName; port = $Port; wsPort = $WsPort } | ConvertTo-Json),
-  (New-Object System.Text.UTF8Encoding $false))
+$serverJson = [ordered]@{ host = $HostName; port = $Port; wsPort = $WsPort; enrollUser = 'heartlink-enroll'; enrollPassword = $enrollPassword }
+[System.IO.File]::WriteAllText($serverFile, ($serverJson | ConvertTo-Json), $utf8)
 Write-Host "Wrote $serverFile"
+
+# The sketches include this, so devices can join with an invite code
+$caText = ((Get-Content $caCrt -Raw).Trim() -replace "`r", '')
+$header = @"
+// Made by setup-server.ps1: your server's address and certificate, and the
+// login for invite codes. Private: git ignores this file. Don't share it.
+#pragma once
+#define HL_SERVER_HOST "$HostName"
+#define HL_SERVER_PORT $Port
+#define HL_ENROLL_USER "heartlink-enroll"
+#define HL_ENROLL_PASS "$enrollPassword"
+const char HL_SERVER_CA[] = R"HLCA($caText
+)HLCA";
+"@
+$header = ($header -replace "`r", '') + "`n"
+foreach ($sketch in @('heart_link_stick', 'heart_link_amoled')) {
+  $dir = Join-Path (Split-Path $PSScriptRoot -Parent) $sketch
+  if (Test-Path $dir) {
+    [System.IO.File]::WriteAllText((Join-Path $dir 'heartlink_server.h'), $header, $utf8)
+    Write-Host "Wrote $sketch\heartlink_server.h"
+  }
+}
 
 # ---- 6. Router port forward by UPnP (optional) ------------------------------
 $forwarded = $false
@@ -262,6 +300,7 @@ Write-Host "Server: ${HostName}:$Port"
 if (-not $forwarded) {
   Write-Host "Make sure TCP port $Port is forwarded on your router to this PC (or run this again with -UPnP)."
 }
+Write-Host 'Upload the sketches again, so they include the new heartlink_server.h (needed for invite codes).'
 Write-Host 'Next: open the admin panel to create groups and set up devices:'
 Write-Host '    powershell -ExecutionPolicy Bypass -File .\admin-panel.ps1'
 Write-Host 'Devices still on version 1 firmware can no longer connect: upload the new sketches and set them up in the panel.'
