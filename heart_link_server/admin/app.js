@@ -5,21 +5,27 @@
 //     plugin, driven by JSON commands on $CONTROL/dynamic-security/v1
 //   - live device status: heartlink/v2/<group>/<device>/status (retained)
 //   - activity: heartlink/v2/<group>/<device>/msg
-// Devices are set up over USB with Web Serial (Edge / Chrome).
+//   - invites: heartlink/enroll/<enrollment id> (retained, encrypted with the code)
+// Devices are set up over USB with Web Serial (Edge / Chrome), or with an
+// invite code that the device's owner types into its Wi-Fi setup page.
 'use strict';
 
 const DYNSEC = '$CONTROL/dynamic-security/v1';
 const GROUP_PREFIX = 'hl-';           // dynsec group  "hl-<gid>"
 const ROLE_PREFIX = 'hl-group-';      // dynsec role   "hl-group-<gid>"
-const ADMIN_ROLE = 'heartlink-admin'; // lets the admin send test hearts
+const ADMIN_ROLE = 'heartlink-admin'; // lets the admin send test hearts and invites
+const ENROLL_ROLE = 'heartlink-enroll';
+const ENROLL_PREFIX = 'heartlink/enroll/';
+const INVITE_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'; // no I, L, O, U
+const INVITE_ITERATIONS = 10000;
 
 const state = {
   cfg: null,
   client: null,
   connected: false,
   groups: new Map(),   // gid -> { gid, name, key, created, members: [deviceId] }
-  devices: new Map(),  // deviceId -> { id, name, board, gid }
-  status: new Map(),   // deviceId -> { online, name, board, fw, at }
+  devices: new Map(),  // login -> { id, name, board, gid, invite }
+  status: new Map(),   // login -> { online, name, board, fw, id, at }
   pending: new Map(),  // dynsec correlation id -> { resolve, reject, timer }
   wizard: null,
 };
@@ -78,9 +84,55 @@ function ago(t) {
   return new Date(t).toLocaleString();
 }
 
+// By login or by device id (they differ for devices that joined with an invite)
 function deviceLabel(id) {
   const d = state.devices.get(id);
-  return d?.name || state.status.get(id)?.name || id;
+  if (d) return d.name;
+  for (const [login, s] of state.status) {
+    if (s.id === id) return state.devices.get(login)?.name || s.name || id;
+  }
+  return state.status.get(id)?.name || id;
+}
+
+// ---------------------------------------------------------------- invite codes
+// The device turns the code into the same key and topic, so only someone with
+// the code can find or read the settings. Must match the sketches' LINK section.
+function newInviteCode() {
+  const bytes = crypto.getRandomValues(new Uint8Array(12));
+  return Array.from(bytes, (b) => INVITE_ALPHABET[b % 32]).join('');
+}
+
+function formatInvite(code) {
+  return code.match(/.{1,4}/g).join('-');
+}
+
+async function sha256Hex(text) {
+  return HL.bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))));
+}
+
+async function enrollIdFor(code) {
+  return 'e' + (await sha256Hex('heartlink-invite:' + code)).slice(0, 24);
+}
+
+async function inviteKey(code) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(code), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'PBKDF2', hash: 'SHA-256', salt: new TextEncoder().encode('heartlink-invite-v1'), iterations: INVITE_ITERATIONS },
+    base, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
+}
+
+const toBase64 = (bytes) => btoa(String.fromCharCode(...bytes));
+
+async function sealInvite(code, config) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const plain = new TextEncoder().encode(JSON.stringify(config));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await inviteKey(code), plain));
+  return JSON.stringify({ v: 1, iv: toBase64(iv), ct: toBase64(ct) });
+}
+
+function publishRetained(topic, payload) {
+  return new Promise((resolve, reject) => state.client.publish(topic, payload, { qos: 1, retain: true },
+    (err) => (err ? reject(err) : resolve())));
 }
 
 // ---------------------------------------------------------------- broker
@@ -170,18 +222,59 @@ function onDynsecResponse(payload) {
   else p.resolve(msg.responses);
 }
 
-// Make sure the admin account may publish test hearts. Safe to repeat.
+// Make sure the admin account may publish test hearts and invites, and that the
+// login devices use with an invite code exists. Safe to repeat.
 async function bootstrap() {
-  await dynsec([{
-    command: 'createRole', rolename: ADMIN_ROLE, textname: 'Heart Link admin',
-    acls: [{ acltype: 'publishClientSend', topic: 'heartlink/v2/#', priority: 0, allow: true }],
-  }], { allowErrors: ['already', 'exists'] });
+  const adminAcls = [
+    { acltype: 'publishClientSend', topic: 'heartlink/v2/#', priority: 0, allow: true },
+    { acltype: 'publishClientSend', topic: ENROLL_PREFIX + '#', priority: 0, allow: true },
+  ];
+  await dynsec([{ command: 'createRole', rolename: ADMIN_ROLE, textname: 'Heart Link admin', acls: adminAcls }],
+    { allowErrors: ['already', 'exists'] });
+  // A role made by an older panel lacks the invite topic
+  const [role] = await dynsec([{ command: 'getRole', rolename: ADMIN_ROLE }]);
+  const has = role.data?.role?.acls || [];
+  for (const acl of adminAcls) {
+    if (!has.some((a) => a.acltype === acl.acltype && a.topic === acl.topic)) {
+      await dynsec([{ command: 'addRoleACL', rolename: ADMIN_ROLE, ...acl }], { allowErrors: ['already exists'] });
+    }
+  }
   // Only add the role if the admin doesn't have it yet: Mosquitto 2.1 answers a
   // repeated addClientRole with "Internal error" rather than "already exists"
   const [admin] = await dynsec([{ command: 'getClient', username: state.cfg.adminUser }]);
   const roles = admin.data?.client?.roles || [];
   if (!roles.some((r) => r.rolename === ADMIN_ROLE)) {
     await dynsec([{ command: 'addClientRole', username: state.cfg.adminUser, rolename: ADMIN_ROLE, priority: 0 }]);
+  }
+  await bootstrapEnroll();
+}
+
+// The shared login in every sketch (heartlink_server.h). %c is the MQTT client id,
+// which the device makes from its invite code: so it can only read its own invite.
+async function bootstrapEnroll() {
+  const { enrollUser: user, enrollPassword: password } = state.cfg;
+  if (!user || !password) return;
+  await dynsec([{
+    command: 'createRole', rolename: ENROLL_ROLE, textname: 'Heart Link invite codes',
+    acls: [{ acltype: 'subscribePattern', topic: ENROLL_PREFIX + '%c', priority: 0, allow: true }],
+  }], { allowErrors: ['already', 'exists'] });
+  const passwordId = (await sha256Hex('heartlink-enroll:' + password)).slice(0, 16);
+  const [existing] = await dynsec([{ command: 'getClient', username: user }], { allowErrors: ['not found'] });
+  const client = existing.data?.client;
+  if (!client) {
+    await dynsec([{
+      command: 'createClient', username: user, password, textname: 'Devices joining with an invite code',
+      textdescription: JSON.stringify({ passwordId }), roles: [{ rolename: ENROLL_ROLE, priority: 0 }],
+    }]);
+  } else if (parseJson(client.textdescription || '{}').passwordId !== passwordId) {
+    // setup-server.ps1 made a new password (or the account was made by hand)
+    await dynsec([
+      { command: 'setClientPassword', username: user, password },
+      { command: 'modifyClient', username: user, textdescription: JSON.stringify({ passwordId }) },
+    ]);
+  }
+  if (client && !(client.roles || []).some((r) => r.rolename === ENROLL_ROLE)) {
+    await dynsec([{ command: 'addClientRole', username: user, rolename: ENROLL_ROLE, priority: 0 }]);
   }
 }
 
@@ -204,10 +297,13 @@ async function refresh() {
     if (!group) continue;
     const meta = parseJson(c.textdescription || '{}');
     const gid = group.groupname.slice(GROUP_PREFIX.length);
-    state.devices.set(c.username, { id: c.username, name: c.textname || c.username, board: meta.board || '', gid });
+    state.devices.set(c.username, {
+      id: c.username, name: c.textname || c.username, board: meta.board || '', gid, invite: meta.invite || null,
+    });
     state.groups.get(gid)?.members.push(c.username);
   }
   render();
+  for (const d of state.devices.values()) if (d.invite && state.status.has(d.id)) claimInvite(d);
 }
 
 // ---------------------------------------------------------------- live traffic
@@ -227,7 +323,33 @@ function onStatus(gid, dev, payload) {
   const prev = state.status.get(dev);
   state.status.set(dev, { ...s, at: Date.now() });
   if (prev && prev.online !== s.online) log(`${s.name || dev} is ${s.online ? 'online' : 'offline'}`);
+  const d = state.devices.get(dev);
+  if (d?.invite) claimInvite(d);
   render();
+}
+
+// A device that joined with an invite code has used it up: remove its settings
+// from the server, and remember which board it is.
+const claiming = new Set();
+async function claimInvite(d) {
+  if (claiming.has(d.id)) return;
+  claiming.add(d.id);
+  try {
+    await publishRetained(ENROLL_PREFIX + d.invite.enroll, '');
+    const s = state.status.get(d.id) || {};
+    await dynsec([{
+      command: 'modifyClient', username: d.id,
+      textdescription: JSON.stringify({ board: s.board || '', joined: new Date().toISOString() }),
+    }]);
+    d.invite = null;
+    d.board = s.board || '';
+    log(`${d.name} joined with its invite code`);
+    render();
+  } catch (e) {
+    log(`Could not finish ${d.name}'s invite: ${e.message}`, 'bad');
+  } finally {
+    claiming.delete(d.id);
+  }
 }
 
 async function onHeartMsg(gid, dev, payload) {
@@ -266,15 +388,19 @@ function renderGroup(g) {
   const online = members.filter((d) => state.status.get(d.id)?.online).length;
   const rows = members.map((d) => {
     const s = state.status.get(d.id);
-    const cls = !s ? 'never' : s.online ? 'online' : 'offline';
-    const label = !s ? 'Not connected yet' : s.online ? 'Online' : `Offline${s.at ? ' (seen ' + ago(s.at) + ')' : ''}`;
+    const pending = d.invite && !s;
+    const cls = pending ? 'invite' : !s ? 'never' : s.online ? 'online' : 'offline';
+    const label = pending ? 'Invite not used yet'
+      : !s ? 'Not connected yet' : s.online ? 'Online' : `Offline${s.at ? ' (seen ' + ago(s.at) + ')' : ''}`;
+    const board = s?.board || d.board;
     return h('tr', {},
       h('td', {}, h('strong', {}, d.name)),
-      h('td', {}, d.board === 'amoled' ? 'AMOLED' : d.board === 'stick' ? 'Stick' : d.board || '-'),
+      h('td', {}, board === 'amoled' ? 'AMOLED' : board === 'stick' ? 'Stick' : board || '-'),
       h('td', {}, h('span', { class: 'state ' + cls }, h('span', { class: 'dot' }), label)),
-      h('td', { class: 'mono' }, d.id),
+      h('td', { class: 'mono' }, pending ? formatInvite(d.invite.code) : s?.id || d.id),
       h('td', { class: 'right' },
-        h('button', { class: 'ghost small danger', onclick: () => removeDevice(g, d) }, 'Remove')));
+        pending && h('button', { class: 'ghost small', onclick: () => showGiftCards(g, [d]) }, 'Gift card'),
+        h('button', { class: 'ghost small danger', onclick: () => removeDevice(g, d) }, pending ? 'Cancel' : 'Remove')));
   });
   return h('article', { class: 'group' },
     h('div', { class: 'group-head' },
@@ -285,13 +411,15 @@ function renderGroup(g) {
           h('span', { class: 'mono' }, g.gid))),
       h('div', { class: 'group-actions' },
         h('button', { class: 'primary small', onclick: () => openWizard(g) }, 'Add device'),
+        h('button', { class: 'small', onclick: () => openInvite(g) }, 'Invite devices'),
         h('button', { class: 'small', onclick: () => sendTestHeart(g), disabled: !members.length }, 'Send test heart'),
         h('button', { class: 'ghost small danger', onclick: () => deleteGroup(g) }, 'Delete group'))),
     members.length
       ? h('table', { class: 'members' },
-          h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Board'), h('th', {}, 'Status'), h('th', {}, 'Device id'), h('th', {}))),
+          h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Board'), h('th', {}, 'Status'), h('th', {}, 'Device id / invite code'), h('th', {}))),
           h('tbody', {}, rows))
-      : h('p', { class: 'no-members' }, 'No devices yet. Plug one in and choose "Add device".'));
+      : h('p', { class: 'no-members' },
+          'No devices yet. Plug one in and choose "Add device", or "Invite devices" for devices you give away.'));
 }
 
 // ---------------------------------------------------------------- actions
@@ -333,12 +461,22 @@ async function clearStatus(gid, deviceId) {
   state.status.delete(deviceId);
 }
 
+async function clearInvite(d) {
+  if (d.invite?.enroll) await publishRetained(ENROLL_PREFIX + d.invite.enroll, '');
+}
+
 async function removeDevice(g, d) {
-  if (!await confirmAction(`Remove ${d.name}?`,
-    `${d.name} will be disconnected and can no longer send or receive hearts over the internet. ` +
-    `To use it again, add it to a group with "Add device".`, 'Remove')) return;
+  const pending = d.invite && !state.status.has(d.id);
+  const ok = pending
+    ? await confirmAction(`Cancel ${d.name}'s invite?`,
+      `The invite code ${formatInvite(d.invite.code)} will stop working.`, 'Cancel invite')
+    : await confirmAction(`Remove ${d.name}?`,
+      `${d.name} will be disconnected and can no longer send or receive hearts over the internet. ` +
+      `To use it again, add it to a group with "Add device" or "Invite devices".`, 'Remove');
+  if (!ok) return;
   try {
     await dynsec([{ command: 'deleteClient', username: d.id }]);
+    await clearInvite(d);
     await clearStatus(g.gid, d.id);
     log(`Removed ${d.name} from "${g.name}"`);
     await refresh();
@@ -352,7 +490,11 @@ async function deleteGroup(g) {
     const cmds = g.members.map((id) => ({ command: 'deleteClient', username: id }));
     cmds.push({ command: 'deleteGroup', groupname: GROUP_PREFIX + g.gid }, { command: 'deleteRole', rolename: ROLE_PREFIX + g.gid });
     await dynsec(cmds, { allowErrors: ['not found'] });
-    for (const id of g.members) await clearStatus(g.gid, id);
+    for (const id of g.members) {
+      const d = state.devices.get(id);
+      if (d) await clearInvite(d);
+      await clearStatus(g.gid, id);
+    }
     log(`Deleted group "${g.name}"`);
     await refresh();
   } catch (e) { toast('Could not delete: ' + e.message, true); }
@@ -560,8 +702,11 @@ async function wizardSetup() {
   try {
     step = progress('Creating the device\'s account on the server');
     const password = randomPassword();
-    await dynsec([{ command: 'deleteClient', username: dev.id }], { allowErrors: ['not found'] });
-    if (dev.group && dev.group !== g.gid) await clearStatus(dev.group, dev.id);
+    // Its old login: its id, or one from an invite code
+    for (const login of new Set([dev.id, dev.user].filter(Boolean))) {
+      await dynsec([{ command: 'deleteClient', username: login }], { allowErrors: ['not found'] });
+      if (dev.group && (dev.group !== g.gid || login !== dev.id)) await clearStatus(dev.group, login);
+    }
     await dynsec([{
       command: 'createClient', username: dev.id, password, textname: name,
       textdescription: JSON.stringify({ board: dev.board }),
@@ -608,6 +753,83 @@ function waitFor(cond, ms) {
   });
 }
 
+// ---------------------------------------------------------------- invite devices
+// For devices you give away: no USB needed. Each device gets its own login, made
+// now, and an invite code. Its settings wait on the server, encrypted with the
+// code, until the device's new owner types the code into its Wi-Fi setup page.
+function inviteRow(name = '') {
+  const row = h('div', { class: 'invite-row' },
+    h('input', { placeholder: 'Name, e.g. Sam', value: name, maxlength: 15, 'aria-label': 'Device name' }),
+    h('button', { type: 'button', class: 'ghost small', onclick: () => row.remove() }, 'Remove'));
+  return row;
+}
+
+function openInvite(group) {
+  if (!state.cfg.enrollUser) {
+    return toast('Run setup-server.ps1 again, then restart the panel: it adds what invite codes need.', true);
+  }
+  state.inviteGroup = group;
+  $('#inviteGroupName').textContent = group.name;
+  $('#inviteRows').replaceChildren(inviteRow(), inviteRow());
+  $('#inviteCreate').disabled = false;
+  $('#inviteDialog').showModal();
+  $('#inviteRows input').focus();
+}
+
+async function createInvites() {
+  const g = state.inviteGroup;
+  const names = [...$('#inviteRows').querySelectorAll('input')].map((i) => i.value.trim()).filter(Boolean);
+  if (!names.length) return toast('Enter a name for each device', true);
+  const bad = names.find((n) => !/^[ -~]{1,15}$/.test(n));
+  if (bad) return toast(`"${bad}": use 1-15 plain letters, digits or punctuation`, true);
+  if (!/^[0-9a-f]{64}$/.test(g.key || '')) return toast('This group has no secret key. Create a new group.', true);
+  $('#inviteCreate').disabled = true;
+  const made = [];
+  try {
+    for (const name of names) {
+      const code = newInviteCode();
+      const enroll = await enrollIdFor(code);
+      const login = 'hi' + randomHex(6);   // like a device id, but "hi" for "invite"
+      const password = randomPassword();
+      const invite = { code, enroll, created: new Date().toISOString() };
+      await dynsec([{
+        command: 'createClient', username: login, password, textname: name,
+        textdescription: JSON.stringify({ invite }),
+        groups: [{ groupname: GROUP_PREFIX + g.gid, priority: 0 }],
+      }]);
+      const config = {
+        v: 2, name, group: g.gid, groupName: g.name, key: g.key,
+        host: state.cfg.host, port: state.cfg.port, user: login, pass: password, ca: state.cfg.ca,
+      };
+      await publishRetained(ENROLL_PREFIX + enroll, await sealInvite(code, config));
+      made.push({ id: login, name, invite });
+      log(`Made an invite code for ${name} in "${g.name}"`);
+    }
+  } catch (e) {
+    toast('Could not make the invite: ' + e.message, true);
+  }
+  $('#inviteDialog').close();
+  await refresh();
+  if (made.length) showGiftCards(g, made);
+}
+
+// Cards to print and put in the box, one per device
+function showGiftCards(g, devices) {
+  const cards = devices.map((d) => h('article', { class: 'gift-card' },
+    h('div', { class: 'gift-head' }, h('span', { class: 'logo', 'aria-hidden': 'true' }, '♥'), ' Heart Link'),
+    h('p', { class: 'gift-for' }, `For ${d.name}`, h('span', {}, ` · ${g.name}`)),
+    h('ol', {},
+      h('li', {}, 'Plug in your Heart Link. Its screen shows "Wi-Fi setup" and a QR code.'),
+      h('li', {}, 'Point your phone\'s camera at the QR code and join the network it offers ' +
+        '(or join the network named on the screen, with the password shown).'),
+      h('li', {}, 'A page opens (or go to 192.168.4.1). Choose your home Wi-Fi, type its password and this code:')),
+    h('p', { class: 'gift-code' }, formatInvite(d.invite.code)),
+    h('p', { class: 'gift-foot' }, 'It restarts, joins, and shows the other hearts in your group. ' +
+      'To change Wi-Fi later, hold the BOOT button for 5 seconds.')));
+  $('#giftCards').replaceChildren(...cards);
+  $('#giftDialog').showModal();
+}
+
 // ---------------------------------------------------------------- wiring
 $('#newGroupBtn').addEventListener('click', () => {
   $('#groupName').value = '';
@@ -627,6 +849,9 @@ $('#wizCancel').addEventListener('click', closeWizard);
 $('#deviceDialog').addEventListener('cancel', (e) => { e.preventDefault(); closeWizard(); });
 $('#addWifiBtn').addEventListener('click', () => $('#wifiRows').append(wifiRow()));
 $('#clearLogBtn').addEventListener('click', () => $('#log').replaceChildren());
+$('#inviteAddBtn').addEventListener('click', () => $('#inviteRows').append(inviteRow()));
+$('#inviteForm').addEventListener('submit', (e) => { e.preventDefault(); createInvites(); });
+$('#giftPrint').addEventListener('click', () => window.print());
 setInterval(() => state.connected && render(), 30000); // keep "seen x min ago" fresh
 
 start();

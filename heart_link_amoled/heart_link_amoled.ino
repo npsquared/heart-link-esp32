@@ -35,6 +35,8 @@
 #include "mbedtls/md.h"    // HMAC-SHA256, for signing messages
 #include "mbedtls/base64.h"
 #include "esp_mac.h"
+#include "mbedtls/gcm.h"     // decrypting invite settings
+#include "qrcodegen.h"      // the Wi-Fi QR code (in this folder; Project Nayuki, MIT licence)
 #include <ESP_I2S.h>    // comes with the ESP32 boards package
 #include "es8311.h"     // the audio chip's driver, from Espressif (in this folder)
 
@@ -86,7 +88,17 @@ uint8_t touchAddr = 0;
 // Types for the LINK section further down. They're up here because the
 // Arduino IDE declares every function near the top of the sketch, and those
 // declarations need these types to exist already.
-const char *FW_VERSION = "2.0.0";
+const char *FW_VERSION = "2.1.0";
+
+// Your server, for devices set up with an invite code instead of over USB.
+// setup-server.ps1 writes heartlink_server.h (ignored by git); without it,
+// devices can only be set up over USB in the admin panel.
+#if __has_include("heartlink_server.h")
+#include "heartlink_server.h"
+#define HAVE_SERVER_CONFIG 1
+#else
+#define HAVE_SERVER_CONFIG 0
+#endif
 const int MAX_WIFI = 6;     // Wi-Fi networks a device remembers
 const int MAX_PEERS = 16;   // other devices in the group
 
@@ -140,6 +152,7 @@ struct Event {
   bool online;          // EV_STATUS
   bool removed;         // EV_STATUS: no status any more (removed in the admin panel)
   char name[16];        // EV_STATUS
+  char user[16];        // EV_STATUS: the device's login on the server
 };
 
 // Another device in the group, as far as this one knows
@@ -147,6 +160,7 @@ struct Peer {
   bool used;
   uint8_t mac[6];
   char name[16];
+  char user[16];           // its login on the server (its device id, or a login from an invite)
   bool isAdmin;            // the admin panel's test hearts
   bool hasStatus;          // the server has told us about it
   bool online;             // ... and it's connected
@@ -212,7 +226,7 @@ enum LinkStatus : uint8_t { LINK_NONE, LINK_ONLINE, LINK_NEARBY };
 enum Footer : uint8_t { FOOT_HINT, FOOT_SENDING, FOOT_DELIVERED, FOOT_PARTIAL, FOOT_FAILED, FOOT_HOLD };
 
 // What the whole screen shows
-enum Mode : uint8_t { MODE_RUN, MODE_UNSET, MODE_SETUP };
+enum Mode : uint8_t { MODE_RUN, MODE_UNSET, MODE_SETUP, MODE_ENROLL };
 
 struct View {
   unsigned long now;
@@ -236,6 +250,10 @@ struct View {
   int   acked, expected; // FOOT_DELIVERED / FOOT_PARTIAL: how many got our heart
   const char *deviceId;  // MODE_UNSET
   const char *apName, *apPass;   // MODE_SETUP
+  const uint8_t *qr;     // MODE_SETUP: the Wi-Fi QR code, one byte per module, row by row
+  int   qrSize;          // ... modules per side (0: none)
+  bool  inviteSetup;     // MODE_SETUP: not set up yet, so the page also asks for an invite code
+  const char *enrollHeading, *enrollDetail;   // MODE_ENROLL
 };
 
 // A colour part way between two colours (f = 0 gives a, f = 1 gives b)
@@ -308,6 +326,48 @@ void drawSparks(unsigned long now) {
   }
 }
 
+// A QR code in a white square (with the quiet margin scanners need), at most
+// `box` pixels wide, centred on cx
+void drawQr(int cx, int top, int box, const uint8_t *modules, int size) {
+  const int quiet = 3;
+  int n = size + 2 * quiet;
+  int scale = box / n;
+  if (scale < 1) scale = 1;
+  int x0 = cx - n * scale / 2;
+  gfx->fillRect(x0, top, n * scale, n * scale, RGB565(255, 255, 255));
+  for (int y = 0; y < size; y++) {
+    for (int x = 0; x < size; x++) {
+      if (!modules[y * size + x]) continue;
+      int run = 1;   // draw runs of dark modules as one rectangle
+      while (x + run < size && modules[y * size + x + run]) run++;
+      gfx->fillRect(x0 + (quiet + x) * scale, top + (quiet + y) * scale, run * scale, scale, RGB565(0, 0, 0));
+      x += run - 1;
+    }
+  }
+}
+
+// Draws text centred on cx, wrapped at spaces to lines of at most maxChars
+int drawWrapped(const char *text, int cx, int y, int size, uint16_t color, int maxChars) {
+  char line[48];
+  while (*text) {
+    int len = strlen(text);
+    int take = len;
+    if (len > maxChars) {
+      take = maxChars;
+      while (take > 0 && text[take] != ' ') take--;
+      if (take == 0) take = maxChars;
+    }
+    if (take > (int)sizeof line - 1) take = sizeof line - 1;
+    memcpy(line, text, take);
+    line[take] = 0;
+    drawCentered(line, cx, y, size, color);
+    y += 12 * size;
+    text += take;
+    while (*text == ' ') text++;
+  }
+  return y;
+}
+
 // The screens for "not set up yet" and the Wi-Fi setup instructions
 void drawInfo(const View &v) {
   gfx->fillScreen(COL_BG);
@@ -321,16 +381,23 @@ void drawInfo(const View &v) {
     drawCentered(v.deviceId, cx, 400 + v.oy, 2, COL_DIMTEXT);
     return;
   }
-  drawCentered("Wi-Fi setup", cx, 28 + v.oy, 3, COL_TEXT);
-  drawCentered("1. On your phone, join", cx, 88 + v.oy, 2, COL_DIMTEXT);
-  drawCentered("this Wi-Fi network:", cx, 112 + v.oy, 2, COL_DIMTEXT);
-  drawCentered(v.apName, cx, 146 + v.oy, 3, COL_GOOD);
-  drawCentered("Password:", cx, 190 + v.oy, 2, COL_DIMTEXT);
-  drawCentered(v.apPass, cx, 220 + v.oy, 4, COL_GOOD);
-  drawCentered("2. Open the page that pops", cx, 290 + v.oy, 2, COL_DIMTEXT);
-  drawCentered("up, or go to", cx, 314 + v.oy, 2, COL_DIMTEXT);
-  drawCentered("192.168.4.1", cx, 342 + v.oy, 3, COL_ONLINE);
-  drawCentered("3. Choose your home Wi-Fi.", cx, 392 + v.oy, 2, COL_DIMTEXT);
+  if (v.mode == MODE_ENROLL) {
+    drawCentered(v.enrollHeading, cx, 70 + v.oy, 3, COL_TEXT);
+    drawHeart(cx, 190 + v.oy, 50, mixColor(FLASH_RGB, HEART_RGB, 0.6f + 0.4f * v.breath));
+    drawWrapped(v.enrollDetail, cx, 300 + v.oy, 2, COL_DIMTEXT, 28);
+    return;
+  }
+  drawCentered(v.inviteSetup ? "Set me up" : "Wi-Fi setup", cx, 14 + v.oy, 3, COL_TEXT);
+  drawCentered("Scan with your phone's camera:", cx, 48 + v.oy, 2, COL_DIMTEXT);
+  if (v.qrSize) drawQr(cx, 70 + v.oy, 216, v.qr, v.qrSize);
+  drawCentered("or join this Wi-Fi network:", cx, 296 + v.oy, 2, COL_DIMTEXT);
+  drawCentered(v.apName, cx, 318 + v.oy, 3, COL_GOOD);
+  char pass[24];
+  snprintf(pass, sizeof pass, "password %s", v.apPass);
+  drawCentered(pass, cx, 350 + v.oy, 2, COL_GOOD);
+  drawCentered("Then use the page that opens,", cx, 380 + v.oy, 2, COL_DIMTEXT);
+  drawCentered("or go to 192.168.4.1", cx, 402 + v.oy, 2, COL_DIMTEXT);
+  if (v.inviteSetup) drawCentered("Have your invite code ready.", cx, 426 + v.oy, 2, COL_ONLINE);
 }
 
 void drawView(const View &v) {
@@ -412,15 +479,32 @@ void drawView(const View &v) {
 }
 
 #ifdef PREVIEW
+#include "qrcodegen.h"
+int previewQr(const char *text, uint8_t *modules) {
+  static uint8_t temp[qrcodegen_BUFFER_LEN_FOR_VERSION(7)], code[qrcodegen_BUFFER_LEN_FOR_VERSION(7)];
+  if (!qrcodegen_encodeText(text, temp, code, qrcodegen_Ecc_MEDIUM, 1, 7, qrcodegen_Mask_AUTO, true)) return 0;
+  int size = qrcodegen_getSize(code);
+  for (int y = 0; y < size; y++)
+    for (int x = 0; x < size; x++) modules[y * size + x] = qrcodegen_getModule(code, x, y);
+  return size;
+}
+
 // Only used by tools/preview. 0 = waiting (one other device, Sam, nearby),
 // 1 = just tapped, in a group of 3 linked over the internet (heart lit up, ring
 // and hearts floating up), 2 = a heart arrived from Sam, 3 = Sam is out of
-// reach, 4 = not set up yet, 5 = Wi-Fi setup instructions.
+// reach, 4 = not set up yet, 5 = setup with a QR code (a gift, so it asks for
+// an invite code), 6 = joining with an invite code, but the code wasn't found.
 void drawScene(float value, bool) {
   int demo = value;
   View v = {};
   v.now = 10000;
-  v.mode = demo == 4 ? MODE_UNSET : demo == 5 ? MODE_SETUP : MODE_RUN;
+  v.mode = demo == 4 ? MODE_UNSET : demo == 5 ? MODE_SETUP : demo == 6 ? MODE_ENROLL : MODE_RUN;
+  static uint8_t qr[45 * 45];
+  v.qrSize = previewQr("WIFI:T:WPA;S:HeartLink-2B4C;P:40718823;;", qr);
+  v.qr = qr;
+  v.inviteSetup = true;
+  v.enrollHeading = "Code not found";
+  v.enrollDetail = "Check the invite code: hold BOOT 5 s to enter it again.";
   v.deviceId = "hl3c84271a2b4c";
   v.apName = "HeartLink-2B4C";
   v.apPass = "40718823";
@@ -498,6 +582,7 @@ unsigned long sendStateMs = 0;     // when sendState last changed
 int sendExpected = 0;              // devices reachable when we sent it
 int sendAcked = 0;                 // devices that confirmed it
 char lastFromName[16] = "";        // who sent the latest heart we received
+char inviteCode[16] = "";          // an invite code entered on the setup page, until used
 
 uint32_t nextCounter = 1, counterLimit = 0;
 
@@ -548,6 +633,7 @@ void loadConfig() {
   serverCa = prefs.getString("ca", "");
   bool haveKey = prefs.getBytes("key", cfg.key, sizeof cfg.key) == sizeof cfg.key;
   String wifiJson = prefs.getString("wifi", "[]");
+  copyText(inviteCode, sizeof inviteCode, prefs.getString("invite", "").c_str());
   prefs.end();
 
   JsonDocument doc;
@@ -608,6 +694,7 @@ void replyDevice() {
   doc["fw"] = FW_VERSION;
   doc["name"] = cfg.name;
   doc["group"] = cfg.group;
+  doc["user"] = cfg.user;   // its server login (not its id, if it joined with an invite)
   doc["provisioned"] = cfg.ok;
   doc["wifiCount"] = cfg.wifiCount;
   Serial.print("HL DEVICE ");
@@ -615,13 +702,11 @@ void replyDevice() {
   Serial.println();
 }
 
-const char *applyConfig(const String &b64) {
-  size_t jsonLen = 0;
-  static uint8_t json[6144];
-  if (mbedtls_base64_decode(json, sizeof json - 1, &jsonLen, (const uint8_t *)b64.c_str(), b64.length()) != 0) return "bad base64";
-  json[jsonLen] = 0;
+// Checks and saves settings (from the admin panel over USB, or from an invite).
+// Returns nullptr when saved, otherwise what's wrong.
+const char *applyConfigJson(const char *json, bool fromInvite) {
   JsonDocument doc;
-  if (deserializeJson(doc, (const char *)json)) return "bad JSON";
+  if (deserializeJson(doc, json)) return "bad JSON";
 
   const char *name = doc["name"] | "";
   const char *group = doc["group"] | "";
@@ -636,7 +721,7 @@ const char *applyConfig(const String &b64) {
   if (!parseHex(group, groupBytes, 4)) return "bad group id";
   if (!parseHex(keyHex, key, 32)) return "bad group key";
   if (!host[0] || strlen(host) > 63 || !user[0] || strlen(user) > 15 || strlen(pass) > 32) return "bad server login";
-  if (strcmp(user, myId) != 0) return "login is for another device";
+  if (!fromInvite && strcmp(user, myId) != 0) return "login is for another device";
   if (!strstr(ca, "BEGIN CERTIFICATE")) return "missing certificate";
 
   prefs.begin("heartlink", false);
@@ -649,6 +734,7 @@ const char *applyConfig(const String &b64) {
   prefs.putString("user", user);
   prefs.putString("pass", pass);
   prefs.putString("ca", ca);
+  prefs.remove("invite");   // used up
   prefs.end();
 
   // Wi-Fi networks are only replaced when the panel sends some, so a
@@ -665,6 +751,14 @@ const char *applyConfig(const String &b64) {
     saveWifiList();
   }
   return nullptr;
+}
+
+const char *applyConfig(const String &b64) {
+  size_t jsonLen = 0;
+  static uint8_t json[6144];
+  if (mbedtls_base64_decode(json, sizeof json - 1, &jsonLen, (const uint8_t *)b64.c_str(), b64.length()) != 0) return "bad base64";
+  json[jsonLen] = 0;
+  return applyConfigJson((const char *)json, false);
 }
 
 void handleSerialLine(const String &line) {
@@ -908,13 +1002,19 @@ void onMqttEvent(void *, esp_event_base_t, int32_t id, void *data) {
       memcpy(&ev.msg, e->data, sizeof ev.msg);
       xQueueSend(inbox, &ev, 0);
     } else if (restLen == 7 && memcmp(slash, "/status", 7) == 0) {
-      if (!parseDeviceId(device, deviceLen, ev.mac) || memcmp(ev.mac, myMac, 6) == 0) return;
+      if (deviceLen == 0 || deviceLen >= sizeof ev.user) return;
+      memcpy(ev.user, device, deviceLen);
+      ev.user[deviceLen] = 0;
+      if (strcmp(ev.user, cfg.user) == 0) return;   // our own status
       ev.type = EV_STATUS;
       if (e->data_len == 0) {
         ev.removed = true;
       } else {
         JsonDocument doc;
         if (deserializeJson(doc, e->data, e->data_len)) return;
+        // The device id is in the status; older devices only have it in the topic
+        const char *id = doc["id"] | ev.user;
+        if (!parseDeviceId(id, strlen(id), ev.mac) || memcmp(ev.mac, myMac, 6) == 0) return;
         ev.online = doc["online"] | false;
         copyText(ev.name, sizeof ev.name, doc["name"] | "");
       }
@@ -926,13 +1026,18 @@ void onMqttEvent(void *, esp_event_base_t, int32_t id, void *data) {
 // Returns true when a new heart has arrived
 bool handleEvent(const Event &e, unsigned long now) {
   if (e.type == EV_STATUS) {
-    Peer *p = findPeer(e.mac, !e.removed);
-    if (!p) return false;
-    if (e.removed) {
-      p->hasStatus = false;
-      p->online = false;
+    if (e.removed) {   // removed in the admin panel: forget what the server said about it
+      for (auto &p : peers) {
+        if (p.used && strcmp(p.user, e.user) == 0) {
+          p.hasStatus = false;
+          p.online = false;
+        }
+      }
       return false;
     }
+    Peer *p = findPeer(e.mac, true);
+    if (!p) return false;
+    copyText(p->user, sizeof p->user, e.user);
     if (p->hasStatus && p->online != e.online) {
       Serial.printf("%s is %s\n", e.name[0] ? e.name : "a device", e.online ? "online" : "offline");
     }
@@ -1021,6 +1126,7 @@ void internetBegin() {
   snprintf(groupStatusTopic, sizeof groupStatusTopic, "heartlink/v2/%s/+/status", cfg.group);
   JsonDocument doc;
   doc["online"] = true;
+  doc["id"] = myId;      // our login may not be our device id (devices set up with an invite)
   doc["name"] = cfg.name;
   doc["board"] = BOARD;
   doc["fw"] = FW_VERSION;
@@ -1130,15 +1236,218 @@ bool linkUpdate(unsigned long now) {
   }
   return gotHeart;
 }
+
+// ---- Joining with an invite code ------------------------------------------------
+// A device that isn't set up yet, given Wi-Fi and an invite code on its setup
+// page, fetches its settings from your server by itself. The admin panel left
+// them there, encrypted with a key made from the code (PBKDF2-HMAC-SHA256, then
+// AES-256-GCM), on a topic named after a hash of the code. The shared
+// "heartlink-enroll" login may only read the topic named by its client id, so
+// it can only fetch settings for a code it already knows.
+
+const int INVITE_LENGTH = 12;
+const int INVITE_ITERATIONS = 10000;
+const unsigned long ENROLL_PATIENCE_MS = 60000;   // before saying something's wrong
+
+enum EnrollState : uint8_t { ENROLL_NONE, ENROLL_WIFI, ENROLL_SERVER, ENROLL_WAITING, ENROLL_DONE, ENROLL_NOT_FOUND, ENROLL_BAD };
+EnrollState enrollState = ENROLL_NONE;
+unsigned long enrollSinceMs = 0;
+char enrollClientId[32], enrollTopic[48];
+esp_mqtt_client_handle_t enrollMqtt = nullptr;
+char enrollBuf[8192];
+volatile int enrollLen = -1;       // set by the MQTT task when the settings arrive
+
+// A code as typed: capitals, no dashes or spaces, O -> 0, I and L -> 1
+int normalizeInvite(const char *in, char *out, size_t size) {
+  const char *alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+  size_t n = 0;
+  for (; *in && n + 1 < size; in++) {
+    char c = toupper((unsigned char)*in);
+    if (c == 'O') c = '0';
+    if (c == 'I' || c == 'L') c = '1';
+    if (strchr(alphabet, c) && c) out[n++] = c;
+  }
+  out[n] = 0;
+  return (int)n;
+}
+
+void sha256Hex(const char *text, char *hex) {
+  uint8_t digest[32];
+  mbedtls_md(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), (const uint8_t *)text, strlen(text), digest);
+  for (int i = 0; i < 32; i++) sprintf(hex + 2 * i, "%02x", digest[i]);
+}
+
+// PBKDF2-HMAC-SHA256, one 32-byte block
+bool inviteKey(const char *code, uint8_t out[32]) {
+  const char *salt = "heartlink-invite-v1";
+  const uint8_t block[4] = {0, 0, 0, 1};
+  uint8_t u[32];
+  mbedtls_md_context_t ctx;
+  mbedtls_md_init(&ctx);
+  if (mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1) != 0) {
+    mbedtls_md_free(&ctx);
+    return false;
+  }
+  mbedtls_md_hmac_starts(&ctx, (const uint8_t *)code, strlen(code));
+  mbedtls_md_hmac_update(&ctx, (const uint8_t *)salt, strlen(salt));
+  mbedtls_md_hmac_update(&ctx, block, sizeof block);
+  mbedtls_md_hmac_finish(&ctx, u);
+  memcpy(out, u, 32);
+  for (int i = 1; i < INVITE_ITERATIONS; i++) {
+    mbedtls_md_hmac_reset(&ctx);
+    mbedtls_md_hmac_update(&ctx, u, sizeof u);
+    mbedtls_md_hmac_finish(&ctx, u);
+    for (int j = 0; j < 32; j++) out[j] ^= u[j];
+  }
+  mbedtls_md_free(&ctx);
+  return true;
+}
+
+// Decrypts the panel's {"v":1,"iv":"<base64>","ct":"<base64>"} (ct ends with the 16-byte tag)
+bool decryptInvite(const char *blob, const char *code, String &json) {
+  JsonDocument doc;
+  if (deserializeJson(doc, blob)) return false;
+  const char *ivB64 = doc["iv"] | "";
+  const char *ctB64 = doc["ct"] | "";
+  static uint8_t ct[6144], plain[6144];
+  uint8_t iv[16], key[32];
+  size_t ivLen = 0, ctLen = 0;
+  if (mbedtls_base64_decode(iv, sizeof iv, &ivLen, (const uint8_t *)ivB64, strlen(ivB64)) != 0 || ivLen != 12) return false;
+  if (mbedtls_base64_decode(ct, sizeof ct, &ctLen, (const uint8_t *)ctB64, strlen(ctB64)) != 0 || ctLen <= 16) return false;
+  if (!inviteKey(code, key)) return false;
+  mbedtls_gcm_context gcm;
+  mbedtls_gcm_init(&gcm);
+  bool ok = mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, key, 256) == 0 &&
+            mbedtls_gcm_auth_decrypt(&gcm, ctLen - 16, iv, 12, nullptr, 0, ct + ctLen - 16, 16, ct, plain) == 0;
+  mbedtls_gcm_free(&gcm);
+  if (!ok) return false;
+  plain[ctLen - 16] = 0;
+  json = (const char *)plain;
+  return true;
+}
+
+// Runs in the MQTT client's task
+void onEnrollEvent(void *, esp_event_base_t, int32_t id, void *data) {
+  esp_mqtt_event_handle_t e = (esp_mqtt_event_handle_t)data;
+  if (id == MQTT_EVENT_CONNECTED) {
+    esp_mqtt_client_subscribe_single(enrollMqtt, enrollTopic, 1);
+    enrollState = ENROLL_WAITING;
+    enrollSinceMs = millis();
+    Serial.println("Invite: reached the server, looking for my settings");
+  } else if (id == MQTT_EVENT_DATA && enrollLen < 0 && e->data_len > 0 && e->data_len == e->total_data_len &&
+             e->data_len < (int)sizeof enrollBuf && e->topic_len == (int)strlen(enrollTopic) &&
+             strncmp(e->topic, enrollTopic, e->topic_len) == 0) {
+    memcpy(enrollBuf, e->data, e->data_len);
+    enrollBuf[e->data_len] = 0;
+    enrollLen = e->data_len;
+  }
+}
+
+// Starts joining with the invite code from the setup page. Returns false when
+// there's nothing to do (already set up, no code or Wi-Fi, no server settings).
+bool enrollBegin() {
+#if HAVE_SERVER_CONFIG
+  if (cfg.ok || !inviteCode[0] || cfg.wifiCount == 0) return false;
+  char input[48], hex[65];
+  snprintf(input, sizeof input, "heartlink-invite:%s", inviteCode);
+  sha256Hex(input, hex);
+  snprintf(enrollClientId, sizeof enrollClientId, "e%.24s", hex);
+  snprintf(enrollTopic, sizeof enrollTopic, "heartlink/enroll/%s", enrollClientId);
+  enrollState = ENROLL_WIFI;
+  enrollSinceMs = millis();
+  WiFi.setSleep(false);
+  esp_mqtt_client_config_t mc = {};
+  mc.broker.address.hostname = HL_SERVER_HOST;
+  mc.broker.address.port = HL_SERVER_PORT;
+  mc.broker.address.transport = MQTT_TRANSPORT_OVER_SSL;
+  mc.broker.verification.certificate = HL_SERVER_CA;
+  mc.broker.verification.skip_cert_common_name_check = true;   // see internetBegin()
+  mc.credentials.client_id = enrollClientId;
+  mc.credentials.username = HL_ENROLL_USER;
+  mc.credentials.authentication.password = HL_ENROLL_PASS;
+  mc.buffer.size = sizeof enrollBuf;   // the settings arrive in one piece (the default is 1 KB)
+  mc.session.keepalive = 30;
+  enrollMqtt = esp_mqtt_client_init(&mc);
+  if (!enrollMqtt) return false;
+  esp_mqtt_client_register_event(enrollMqtt, MQTT_EVENT_ANY, onEnrollEvent, nullptr);
+  esp_mqtt_client_start(enrollMqtt);
+  xTaskCreatePinnedToCore(wifiTask, "wifi", 6144, nullptr, 1, nullptr, 0);
+  Serial.printf("Invite: joining Wi-Fi, then fetching settings for code %.4s-...\n", inviteCode);
+  return true;
+#else
+  return false;
+#endif
+}
+
+// Call every loop() while joining
+void enrollPoll(unsigned long now) {
+  if (enrollState == ENROLL_NONE || enrollState == ENROLL_DONE) return;
+  if (enrollState == ENROLL_WIFI && WiFi.status() == WL_CONNECTED) {
+    enrollState = ENROLL_SERVER;
+    enrollSinceMs = now;
+  }
+  if (enrollLen >= 0) {
+    String json;
+    const char *error = decryptInvite(enrollBuf, inviteCode, json) ? applyConfigJson(json.c_str(), true) : "can't decrypt";
+    if (error) {
+      Serial.printf("Invite: settings didn't work (%s)\n", error);
+      enrollState = ENROLL_BAD;
+    } else {
+      Serial.println("Invite: all set! Restarting");
+      enrollState = ENROLL_DONE;
+      restartAtMs = now + 1500;
+    }
+    enrollLen = -1;
+  }
+  if (enrollState == ENROLL_WAITING && now - enrollSinceMs > 15000) enrollState = ENROLL_NOT_FOUND;
+}
+
+bool enrolling() {
+  return enrollState != ENROLL_NONE;
+}
+
+// What the screen says while joining: a heading and a line of detail
+void enrollText(unsigned long now, const char *&heading, const char *&detail) {
+  bool slow = now - enrollSinceMs > ENROLL_PATIENCE_MS;
+  heading = "Joining...";
+  detail = "";
+  switch (enrollState) {
+    case ENROLL_WIFI:
+      detail = slow ? "Can't join the Wi-Fi. Hold BOOT 5 s to check it." : "Connecting to Wi-Fi";
+      break;
+    case ENROLL_SERVER:
+      detail = slow ? "Can't reach the server. Is it on?" : "Reaching the server";
+      break;
+    case ENROLL_WAITING:
+      detail = "Collecting my settings";
+      break;
+    case ENROLL_DONE:
+      heading = "All set!";
+      detail = "Restarting";
+      break;
+    case ENROLL_NOT_FOUND:
+      heading = "Code not found";
+      detail = "Check the invite code: hold BOOT 5 s to enter it again.";
+      break;
+    case ENROLL_BAD:
+      heading = "That didn't work";
+      detail = "Ask for a new invite code, then hold BOOT 5 s.";
+      break;
+    default:
+      break;
+  }
+}
 // ==== LINK END ====
 
 // ==== PORTAL START (keep identical in heart_link_stick and heart_link_amoled) ====
 // The Wi-Fi setup page, for whoever owns the device (say, a gift). The device
 // starts its own Wi-Fi network, "HeartLink-XXXX", protected by a password
-// shown on its screen. Joining it on a phone opens a page to choose the home
-// Wi-Fi network and enter its password.
-// It opens by itself when a set-up device knows no Wi-Fi network yet, and
-// when BOOT is held for 5 seconds. It closes after 10 minutes.
+// shown on its screen, along with a QR code that phones' cameras understand.
+// Joining it on a phone opens a page to choose the home Wi-Fi network and
+// enter its password; a device that isn't set up yet also asks for its invite
+// code (from the admin panel).
+// It opens by itself when a device knows no Wi-Fi network yet (or isn't set
+// up), and when BOOT is held for 5 seconds. It closes after 10 minutes.
 
 WebServer *web = nullptr;
 DNSServer *dns = nullptr;
@@ -1146,6 +1455,21 @@ char apName[20] = "";
 char apPass[9] = "";
 unsigned long portalUntil = 0;
 const unsigned long PORTAL_OPEN_MS = 10UL * 60 * 1000;
+uint8_t qrModules[45 * 45];   // the Wi-Fi QR code, one byte per module (1 = dark), row by row
+int qrSize = 0;               // modules per side (0: none)
+
+// The standard Wi-Fi QR code: a phone's camera offers to join the network
+void makeWifiQr() {
+  char text[96];
+  snprintf(text, sizeof text, "WIFI:T:WPA;S:%s;P:%s;;", apName, apPass);
+  static uint8_t temp[qrcodegen_BUFFER_LEN_FOR_VERSION(7)], code[qrcodegen_BUFFER_LEN_FOR_VERSION(7)];
+  qrSize = 0;
+  if (!qrcodegen_encodeText(text, temp, code, qrcodegen_Ecc_MEDIUM, 1, 7, qrcodegen_Mask_AUTO, true)) return;
+  qrSize = qrcodegen_getSize(code);
+  for (int y = 0; y < qrSize; y++) {
+    for (int x = 0; x < qrSize; x++) qrModules[y * qrSize + x] = qrcodegen_getModule(code, x, y) ? 1 : 0;
+  }
+}
 
 String htmlEscape(const char *s) {
   String out;
@@ -1178,7 +1502,12 @@ void portalSendPage(const String &body) {
 
 void portalHandleRoot() {
   String body = "<h1>&#9829; Heart Link Wi-Fi setup</h1>";
-  body += "<p>Choose your home Wi-Fi network for <b>" + htmlEscape(cfg.name) + "</b>. 2.4 GHz networks only.</p>";
+  if (cfg.ok) {
+    body += "<p>Choose your home Wi-Fi network for <b>" + htmlEscape(cfg.name) + "</b>. 2.4 GHz networks only.</p>";
+  } else {
+    body += "<p>Choose your home Wi-Fi network (2.4 GHz networks only), and type the invite code that came with "
+            "this Heart Link.</p>";
+  }
   int found = WiFi.scanComplete();
   if (found > 0) {
     body += "<p class=muted>Networks nearby (tap one):</p>";
@@ -1195,8 +1524,12 @@ void portalHandleRoot() {
     body += "<p class=muted>Looking for networks... reload this page in a few seconds to see them.</p>";
   }
   body += "<form method=post action=/save><label for=s>Network name</label><input id=s name=s maxlength=32 required>"
-          "<label for=p>Password</label><input id=p name=p type=password maxlength=63>"
-          "<button>Save and connect</button></form>";
+          "<label for=p>Password</label><input id=p name=p type=password maxlength=63>";
+  if (!cfg.ok) {
+    body += "<label for=c>Invite code</label><input id=c name=c required maxlength=20 autocapitalize=characters "
+            "autocomplete=off placeholder='XXXX-XXXX-XXXX'>";
+  }
+  body += "<button>Save and connect</button></form>";
   if (cfg.wifiCount) {
     body += "<p class=muted>Already saved: ";
     for (int i = 0; i < cfg.wifiCount; i++) {
@@ -1215,8 +1548,19 @@ void portalHandleSave() {
     portalSendPage("<h1>Hmm</h1><p>That network name doesn't look right. <a href=/>Try again</a>.</p>");
     return;
   }
+  if (!cfg.ok) {
+    char code[24];
+    if (normalizeInvite(web->arg("c").c_str(), code, sizeof code) != INVITE_LENGTH) {
+      portalSendPage("<h1>Hmm</h1><p>That invite code doesn't look right: it has 12 letters and digits, like "
+                     "7KQ2-9XWM-4HTB. <a href=/>Try again</a>.</p>");
+      return;
+    }
+    prefs.begin("heartlink", false);
+    prefs.putString("invite", code);
+    prefs.end();
+  }
   rememberWifi(ssid.c_str(), pass.c_str());
-  portalSendPage("<h1>Saved &#9829;</h1><p>" + htmlEscape(cfg.name) + " is restarting and will join <b>" +
+  portalSendPage("<h1>Saved &#9829;</h1><p>Your Heart Link is restarting and will join <b>" +
                  htmlEscape(ssid.c_str()) + "</b>. You can close this page.</p>");
   restartAtMs = millis() + 2000;
 }
@@ -1235,11 +1579,12 @@ void portalRedirect() {
 }
 
 void portalStart(unsigned long now) {
-  if (!cfg.ok || portalActive) return;
+  if ((!cfg.ok && !HAVE_SERVER_CONFIG) || portalActive) return;
   snprintf(apName, sizeof apName, "HeartLink-%c%c%c%c", toupper(myId[10]), toupper(myId[11]), toupper(myId[12]), toupper(myId[13]));
   uint32_t h = 2166136261u;   // the password: 8 digits made from the device id (FNV-1a hash)
   for (const char *c = myId; *c; c++) h = (h ^ (uint8_t)*c) * 16777619u;
   snprintf(apPass, sizeof apPass, "%08lu", (unsigned long)(h % 100000000UL));
+  makeWifiQr();
   portalActive = true;
   portalUntil = now + PORTAL_OPEN_MS;
   int channel = WiFi.status() == WL_CONNECTED ? WiFi.channel() : LINK_CHANNEL;
@@ -1557,6 +1902,8 @@ void setup() {
   if (cfg.ok) {
     if (!linkBegin()) Serial.println("ESP-NOW failed to start");
     if (cfg.wifiCount == 0) portalStart(millis());   // no Wi-Fi yet: open the setup page
+  } else if (HAVE_SERVER_CONFIG && !enrollBegin()) {
+    portalStart(millis());   // not set up, no invite code yet: open the setup page
   }
 }
 
@@ -1564,6 +1911,7 @@ void loop() {
   unsigned long now = millis();
   provisioningPoll(now);   // the admin panel, over USB
   portalPoll(now);         // the Wi-Fi setup page, when it's open
+  enrollPoll(now);         // joining with an invite code
 
   if (linkUpdate(now)) {
     received++;
@@ -1601,14 +1949,15 @@ void loop() {
       sendFrom(HEART_X, HEART_Y, now, "BOOT button");
     }
   }
-  if (lastButton && !pressUsed && cfg.ok && now - pressStartMs >= HOLD_FOR_SETUP_MS) {
+  bool canSetup = cfg.ok || HAVE_SERVER_CONFIG;
+  if (lastButton && !pressUsed && canSetup && now - pressStartMs >= HOLD_FOR_SETUP_MS) {
     pressUsed = true;
     portalStart(now);
   }
-  bool holding = lastButton && !pressUsed && cfg.ok && now - pressStartMs >= SHORT_PRESS_MS;
+  bool holding = lastButton && !pressUsed && canSetup && now - pressStartMs >= SHORT_PRESS_MS;
 
-  // Keep the screen on while it shows Wi-Fi setup instructions
-  if (portalActive || holding) wake(now);
+  // Keep the screen on while it shows setup instructions or progress
+  if (portalActive || holding || enrolling()) wake(now);
   if (now - lastActivity > OFF_AFTER_MS) setBrightness(0);
   else if (now - lastActivity > DIM_AFTER_MS) setBrightness(DIM);
 
@@ -1618,10 +1967,14 @@ void loop() {
 
   View v = {};
   v.now = now;
-  v.mode = !cfg.ok ? MODE_UNSET : portalActive ? MODE_SETUP : MODE_RUN;
+  v.mode = portalActive ? MODE_SETUP : cfg.ok ? MODE_RUN : enrolling() ? MODE_ENROLL : MODE_UNSET;
   v.deviceId = myId;
   v.apName = apName;
   v.apPass = apPass;
+  v.qr = qrModules;
+  v.qrSize = qrSize;
+  v.inviteSetup = !cfg.ok;
+  enrollText(now, v.enrollHeading, v.enrollDetail);
   LinkSummary group = linkSummary(now);
   v.link = linkStatus(now);
   v.others = group.total;

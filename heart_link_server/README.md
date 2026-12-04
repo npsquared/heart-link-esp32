@@ -7,7 +7,7 @@ talk directly by radio.
 Devices are organised in **groups**: two or more devices that send hearts to each other, and only to each other.
 Your own pair is one group; a pair you give away is another. You can add a third, fourth or *n*th device to any
 group. You manage everything in the **admin panel**, a web page on this PC: create groups, add devices over USB,
-check who's online, and send test hearts.
+invite devices you give away (no USB needed), check who's online, and send test hearts.
 
 ```
  device ── its home Wi-Fi ── internet ──► your router ──► Mosquitto on your PC ◄── admin panel (this PC only)
@@ -78,12 +78,15 @@ It:
   - devices connect on port 8883: encrypted, no anonymous access, and each device only into its own group
   - the admin panel connects on port 8884, from this PC only
 - opens port 8883 in Windows Firewall and restarts Mosquitto
+- writes `heartlink_server.h` into the `heart_link_stick` and `heart_link_amoled` folders: your server's address,
+  its certificate, and the login devices use to collect their settings with an invite code. Git ignores it, so it
+  never goes to GitHub. **Upload the sketches again after this**, so the devices include it.
 
 Everything private is kept in `C:\ProgramData\HeartLink`, which only administrators can read. Keep `ca.key` there
 private: anyone with it could pretend to be your server.
 
-Running the script again is safe: it keeps the certificate authority, the admin password, and all groups and
-devices.
+Running the script again is safe: it keeps the certificate authority, the admin password, the invite login, and
+all groups and devices. If you change `-HostName` or make a new certificate authority, upload the sketches again.
 
 ## 3. Forward the port on your router
 
@@ -132,11 +135,12 @@ Edge or Chrome.
 | To... | Do this |
 |---|---|
 | Make a new group | **New group**, give it a name (e.g. "Sam & Alex"). It gets its own secret key. |
-| Add a device | Upload the sketch to the device first (see the main README). Plug it into this PC with a USB cable, close the Arduino IDE, then **Add device** on the group, **Choose USB port**, give it a name (up to 15 letters, shown on the others), and **Set up device**. For your own devices, you can preload your Wi-Fi networks under "Wi-Fi networks to preload". |
+| Add a device over USB | Upload the sketch to the device first (see the main README). Plug it into this PC with a USB cable, close the Arduino IDE, then **Add device** on the group, **Choose USB port**, give it a name (up to 15 letters, shown on the others), and **Set up device**. For your own devices, you can preload your Wi-Fi networks under "Wi-Fi networks to preload". |
+| Invite devices (no USB) | **Invite devices** on the group, a name for each device, then **Make invite codes**. Print the cards (or copy the codes). Until a code is used, the device shows as "Invite not used yet", with its code; **Gift card** shows the card again, **Cancel** stops the code working. See step 5. |
 | Move a device to another group | Add it to the other group, the same way. It leaves its old group. |
 | Check a group | Each device shows Online, Offline (with when it was last seen) or Not connected yet. |
 | Test a group | **Send test heart**: every device in the group beats and shows "from Admin". The activity list shows who confirmed it. |
-| Remove a device | **Remove**. It's disconnected and can't log in again, until you add it to a group again. |
+| Remove a device | **Remove**. It's disconnected and can't log in again, until you add it to a group again (over USB, or with a new invite code after erasing it, see step 5). |
 | Delete a group | **Delete group**. All its devices are removed. |
 
 The activity list on the right shows hearts, confirmations and devices coming and going, live. A message signed with
@@ -144,22 +148,36 @@ the wrong key is shown in red: that shouldn't happen.
 
 ## 5. Giving a pair as a gift
 
-1. Upload the sketch to both devices (stick and/or AMOLED; any mix works).
-2. In the admin panel, **New group** (e.g. "Sam & Alex"), then **Add device** for each, named for their owners.
-   Leave "Wi-Fi networks to preload" empty: you don't know their Wi-Fi.
-3. Each device now shows **Wi-Fi setup**, with a Wi-Fi network name like `HeartLink-2B4C` and a password.
+You don't need the devices plugged into this PC, or to know the new owners' Wi-Fi.
+
+1. Upload the sketch to both devices (stick and/or AMOLED; any mix works), after step 2, so they include
+   `heartlink_server.h`. If a device was used before, erase it as you upload: in the Arduino IDE, set
+   **Tools → Erase All Flash Before Sketch Upload → Enabled** for that upload (then set it back). A fresh device
+   shows **Set me up** and a QR code.
+2. In the admin panel, **New group** (e.g. "Sam & Alex"), then **Invite devices** on it, with a name for each
+   device, e.g. "Sam" and "Alex". The devices already know each other: they're in the same group, with the same
+   secret key, so it doesn't matter which device gets which code, as long as each code is used once.
+3. **Print** the cards, and put one in each box. Each card has the steps and an invite code like `7KQ2-9XWM-4HTB`.
 
 The people you give them to then:
 
-1. Power the device, and see the **Wi-Fi setup** screen.
-2. On a phone, join the Wi-Fi network shown, with the password shown.
+1. Power the device. It shows **Set me up** and a QR code.
+2. Point a phone's camera at the QR code and join the Wi-Fi network it offers. (Or join the network shown under the
+   code, e.g. `HeartLink-2B4C`, with the password shown.)
 3. A page opens by itself (or go to `http://192.168.4.1`). Tap their home Wi-Fi network (2.4 GHz), enter its
-   password, and **Save and connect**.
-4. The device restarts and joins. Within a minute it shows the other device as nearby or online.
+   password and the invite code, and **Save and connect**.
+4. The device restarts, joins their Wi-Fi, and collects its settings from your server: "Joining..." then
+   "All set!". It restarts again and, within a minute, shows the other device as nearby or online.
 
-To change Wi-Fi later (moving house, a new router), hold **BOOT** for 5 seconds: the setup page opens again.
-The devices only work over the internet while your PC (the server) is on. Near each other, they work by radio
-regardless.
+The panel shows the device as Online, and the code is used up. If the screen says **Code not found**, the code was
+mistyped or already used: hold **BOOT** for 5 seconds and enter it again.
+
+To change Wi-Fi later (moving house, a new router), hold **BOOT** for 5 seconds: the setup screen and its QR code
+come back. The devices only work over the internet while your PC (the server) is on. Near each other, they work by
+radio regardless.
+
+You can still set up a gift over USB instead (**Add device**, leaving "Wi-Fi networks to preload" empty): the
+device then shows the QR code and setup page without asking for a code.
 
 ## Upgrading from version 1
 
@@ -172,6 +190,9 @@ Version 1 used one shared password and a `secrets.h` in each sketch. Version 2 r
 4. Open the admin panel, make a group for your pair, and add both devices. Preload your home Wi-Fi networks (and the
    phone hotspot) when you add them.
 
+Coming from an earlier version 2: run `setup-server.ps1` again (it adds the invite login and writes
+`heartlink_server.h`), restart the admin panel, and upload the sketches again. Devices already set up keep working.
+
 The old `secrets.h` files in the sketch folders aren't used any more; you can delete them.
 
 ## Troubleshooting
@@ -183,6 +204,11 @@ The old `secrets.h` files in the sketch folders aren't used any more; you can de
 | "Choose USB port" shows no device, or "the device did not answer" | Use a data USB cable, pick the port called "USB JTAG/serial debug unit", and check the device runs the version 2 sketch |
 | A device at home never comes online, but devices elsewhere do | Some routers can't reach the home's own internet name from inside the home. Add that device again, and under **Server address (advanced)** enter this PC's local address (e.g. `192.168.1.20`) |
 | A device elsewhere can't connect, but home ones can | The port forward or DuckDNS isn't working. Check `C:\ProgramData\HeartLink\duckdns-last.txt` says OK, and check the port from outside (step 3) |
+| A gifted device says "Can't join the Wi-Fi" | Hold BOOT for 5 seconds, then choose the Wi-Fi and type its password again (2.4 GHz networks only). Enter the invite code again too |
+| A gifted device says "Can't reach the server" | Your PC is off, or the port forward or DuckDNS isn't working (see the next rows). It keeps trying |
+| A gifted device says "Code not found" | The code was mistyped, cancelled or already used. Check the group in the panel: an unused code shows as "Invite not used yet". Hold BOOT for 5 seconds and enter it again |
+| A gifted device says "That didn't work" | Its settings were damaged. **Cancel** the invite in the panel, make a new one, and enter the new code |
+| **Invite devices** says to run setup-server.ps1 again | You set up the server before invite codes existed: run `setup-server.ps1` again, restart the panel, and upload the sketches again |
 | The device's Serial Monitor says `Wi-Fi: none of my networks found` | Hold BOOT for 5 seconds and choose the Wi-Fi again on the setup page (2.4 GHz networks only) |
 | The Mosquitto service starts, then stops by itself | Its log says why: `Get-Content C:\ProgramData\HeartLink\mosquitto.log -Tail 20` |
 | See what Mosquitto is doing | Its log is `C:\ProgramData\HeartLink\mosquitto.log` (logins, disconnections, errors). For more detail, stop the service (`Stop-Service mosquitto`), then run `& "C:\Program Files\mosquitto\mosquitto.exe" -c "C:\Program Files\mosquitto\mosquitto.conf" -v` and watch. Press Ctrl+C and `Start-Service mosquitto` when done |
@@ -193,6 +219,12 @@ The old `secrets.h` files in the sketch folders aren't used any more; you can de
   topics, and can only send as itself. Every heart is also signed with its group's secret key, which devices check
   on radio and internet messages alike. The admin panel's port only accepts connections from this PC. Keep Mosquitto
   up to date by installing new versions from mosquitto.org now and then.
+- **Invite codes:** a device's settings wait on your server, encrypted with its code, until it collects them. The
+  server keeps each unused code with the device's account (in `dynamic-security.json`, which only administrators
+  can read), so the panel can show the card again. Every sketch includes the invite login, but
+  with it a device can only fetch the settings named after the code it has (12 characters: 60 bits, far too many to
+  guess), and nothing else on the server. A used or cancelled code's settings are deleted from the server. Keep
+  `heartlink_server.h` out of anything you share, all the same.
 - **A lost device:** remove it in the panel. It can't reach the server any more. It still knows its group's key, so
   within radio range it could still send hearts to that group; to rule that out, make a new group and add the
   remaining devices to it.

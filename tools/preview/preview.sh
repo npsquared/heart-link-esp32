@@ -40,7 +40,15 @@ for NAME in SCREEN_W SCREEN_H; do
   if [ -n "$VALUE" ]; then SIZE_FLAGS+=("-D$NAME=$VALUE"); fi
 done
 
-g++ -O1 -std=c++17 ${SIZE_FLAGS[@]+"${SIZE_FLAGS[@]}"} -I "$BUILD" -o "$BUILD/harness" "$HERE/harness.cpp"
+# A sketch that draws QR codes (Heart Link's setup screen) brings qrcodegen.c along
+SKETCH_DIR="$(dirname "$SKETCH")"
+EXTRA=()
+if [ -f "$SKETCH_DIR/qrcodegen.c" ]; then
+  gcc -O1 -c "$SKETCH_DIR/qrcodegen.c" -o "$BUILD/qrcodegen.o"
+  EXTRA=("$BUILD/qrcodegen.o")
+fi
+
+g++ -O1 -std=c++17 ${SIZE_FLAGS[@]+"${SIZE_FLAGS[@]}"} -I "$BUILD" -I "$SKETCH_DIR" -o "$BUILD/harness" "$HERE/harness.cpp" ${EXTRA[@]+"${EXTRA[@]}"}
 (cd "$BUILD" && rm -f frame*.ppm && ./harness "$@")
 
 python3 - "$BUILD" "$(pwd)/preview.png" <<'EOF'

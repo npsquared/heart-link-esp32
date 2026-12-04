@@ -19,7 +19,8 @@
         <button class="primary" id="newGroupBtn" disabled>New group</button>
       </div>
       <p class="hint">A group is a set of devices that send hearts to each other, and only to each other. Each group
-        has its own secret key. Add a device by plugging it into this PC with a USB cable.</p>
+        has its own secret key. Add a device by plugging it into this PC with a USB cable, or invite devices you give
+        away: their new owners type an invite code into the device's Wi-Fi setup page.</p>
       <div id="groups" class="groups"><p class="empty">Loading&hellip;</p></div>
     </section>
 
@@ -96,6 +97,37 @@
       <div class="actions">
         <button type="button" class="ghost" id="wizCancel">Close</button>
         <button type="button" class="primary" id="setupBtn" disabled>Set up device</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Invite devices (no USB) -->
+  <dialog id="inviteDialog">
+    <form method="dialog" id="inviteForm">
+      <h2>Invite devices to <span id="inviteGroupName"></span></h2>
+      <p class="hint">For devices you give away. Each name gets an invite code to put in the box with the device. Its
+        new owner joins the device to their Wi-Fi and types the code: the device then collects its settings from your
+        server and joins this group. Upload the sketch to each device first (with heartlink_server.h made by
+        setup-server.ps1).</p>
+      <div id="inviteRows"></div>
+      <button type="button" class="ghost small" id="inviteAddBtn">Add another</button>
+      <div class="actions">
+        <button type="button" class="ghost" data-close>Cancel</button>
+        <button class="primary" id="inviteCreate">Make invite codes</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Gift cards to print -->
+  <dialog id="giftDialog" class="gift-dialog">
+    <div>
+      <h2 class="no-print">Invite codes</h2>
+      <p class="hint no-print">Print these, or copy the codes. Each code works once. You can see them again in the
+        group until they're used ("Gift card").</p>
+      <div id="giftCards" class="gift-cards"></div>
+      <div class="actions no-print">
+        <button type="button" class="ghost" data-close>Close</button>
+        <button type="button" class="primary" id="giftPrint">Print</button>
       </div>
     </div>
   </dialog>

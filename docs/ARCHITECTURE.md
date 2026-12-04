@@ -33,6 +33,7 @@ the admin panel, security, and how it behaves when parts fail.
 erDiagram
   GROUP ||--|{ DEVICE : "has 2..n"
   GROUP ||--|| ROLE : "grants"
+  DEVICE ||--o| INVITE : "until it joins"
   GROUP {
     string gid "8 hex digits, random"
     string name "e.g. Sam & Alex"
@@ -40,9 +41,15 @@ erDiagram
   }
   DEVICE {
     string id "hl + MAC address (12 hex)"
+    string login "its id (USB), or hi + 12 random hex (invite)"
     string name "up to 15 characters, shown on the others"
     string board "stick or amoled"
     string password "24 random characters, its MQTT login"
+  }
+  INVITE {
+    string code "12 characters, e.g. 7KQ2-9XWM-4HTB"
+    string enroll "e + 24 hex of SHA-256 of the code"
+    blob settings "encrypted with a key from the code"
   }
   ROLE {
     string subscribe "heartlink/v2/gid/#"
@@ -51,9 +58,13 @@ erDiagram
 ```
 
 - In the broker (dynamic-security plugin), a group is a dynsec **group** `hl-<gid>` holding a **role**
-  `hl-group-<gid>`; the group's name and key are kept in its text fields. A device is a dynsec **client** whose
-  username is its device id, a member of its group. `%u` in the role means "the client's own username", so a
-  device can only publish as itself.
+  `hl-group-<gid>`; the group's name and key are kept in its text fields. A device is a dynsec **client**, a member
+  of its group. Its username (its **login**) is its device id when it was set up over USB. A device invited with a
+  code gets its login before the panel knows its device id, so that login is random (`hi…`); its status message
+  carries its real id. `%u` in the role means "the client's own username", so a device can only publish as itself.
+- An **invite** (section 6) is a device's login made in advance, plus its settings waiting on the broker, encrypted
+  with the invite code, until the device collects them. The unused code is kept in the client's text description so
+  the panel can show the card again; it's replaced once the device joins.
 - On the device, the same facts are stored in flash (`Preferences`, namespace `heartlink`): name, group id and
   name, key, server address and port, login, the server's CA certificate, up to 6 Wi-Fi networks, and the message
   counter.
@@ -140,8 +151,11 @@ the original board (SH8601 screen); 0x15 means V2 (CO5300 screen, column offset 
 
 Both sketches share three sections that are byte-for-byte identical in the two `.ino` files and must be kept that
 way: **LINK TYPES** (near the top, because the Arduino IDE declares every function before the first function
-definition, and those declarations need the types), **LINK** (settings, USB set-up, signing, peers, radio, MQTT,
-Wi-Fi) and **PORTAL** (the Wi-Fi setup page). Everything else is per-board UI.
+definition, and those declarations need the types), **LINK** (settings, USB set-up, invite codes, signing, peers,
+radio, MQTT, Wi-Fi) and **PORTAL** (the Wi-Fi setup page and its QR code). Everything else is per-board UI.
+Both folders also carry Project Nayuki's `qrcodegen` (MIT), and, made by `setup-server.ps1` and ignored by git,
+`heartlink_server.h`: the server's address, CA certificate and invite login. Without that file the sketches still
+build, and devices can only be set up over USB.
 
 ```mermaid
 flowchart TB
@@ -149,10 +163,11 @@ flowchart TB
     direction TB
     PROV["provisioningPoll()<br/>USB lines from the admin panel"]
     PORT["portalPoll()<br/>DNS + web server, while set-up is open"]
+    ENR["enrollPoll()<br/>joining with an invite code"]
     INPUT["Input<br/>AMOLED: touch every 20 ms<br/>both: BOOT short press / 5 s hold"]
     LU["linkUpdate()<br/>verify, de-duplicate, peers,<br/>retries, HELLO, re-announce"]
     DRAW["Build View, drawView() to PSRAM canvas,<br/>flush() to the screen"]
-    PROV --> PORT --> LU --> INPUT --> DRAW
+    PROV --> PORT --> ENR --> LU --> INPUT --> DRAW
   end
 
   subgraph CORE0["Background tasks (core 0; the esp-mqtt task may run on either core)"]
@@ -188,6 +203,11 @@ Design choices:
 
 ## 6. Setting up a device
 
+There are two ways: over USB, for devices at hand, and with an **invite code**, for devices given away, which never
+need to be plugged into the server PC.
+
+### Over USB
+
 ```mermaid
 sequenceDiagram
   autonumber
@@ -211,6 +231,48 @@ sequenceDiagram
 The device answers only lines starting with `HL `; its normal log output carries on alongside. Settings meant for
 another device (a different id) are refused. `HL FORGET` erases a device's settings (but never its message counter).
 
+### With an invite code
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor A as You (admin)
+  participant P as Admin panel (browser)
+  participant M as Mosquitto
+  participant D as Device (given away)
+  actor O as New owner
+
+  A->>P: Invite devices: names "Sam", "Alex"
+  loop each name
+    P->>P: code = 12 random characters<br/>enroll id = "e" + SHA-256("heartlink-invite:" + code)[0..24]<br/>key = PBKDF2-SHA256(code, 10000 rounds)
+    P->>M: createClient(hi + random hex, random password, group, {invite})
+    P->>M: publish retained heartlink/enroll/{enroll id}:<br/>AES-256-GCM(key, settings as for USB)
+  end
+  P-->>A: gift cards with the codes, to print
+  Note over D: fresh device: setup screen with a Wi-Fi QR code
+  O->>D: scan the QR code, join its Wi-Fi, open the page:<br/>home Wi-Fi + password + invite code
+  D->>D: save them, restart, join home Wi-Fi
+  D->>M: connect as heartlink-enroll, client id = enroll id<br/>subscribe heartlink/enroll/{enroll id}
+  M-->>D: the retained settings
+  D->>D: derive the key, decrypt, check, save,<br/>forget the code, restart
+  D->>M: connect with its own login, publish status {id, ...}
+  M-->>P: status: the panel deletes the retained settings<br/>and records the board ("joined")
+```
+
+- **The code is the secret.** The broker topic and the decryption key both come from the code, so only someone with
+  the card can find or read the settings; the shared `heartlink-enroll` login compiled into every sketch can
+  subscribe only to `heartlink/enroll/%c`, its own client id (tested on Mosquitto 2.1.4: other invites,
+  wildcards, group topics and `$CONTROL` are all refused, and it can't publish).
+- **Codes** use 32 symbols (digits and capitals without I, L, O, U), 12 of them: 60 bits. Devices read O as 0 and
+  I or L as 1, and ignore dashes and spaces, so a code survives being typed on a phone.
+- **Pairing is the group.** Every invite in a group carries the same group id and key, so the devices know each
+  other as soon as they join; it doesn't matter which device gets which card.
+- **The device's states** on screen: "Connecting to Wi-Fi", "Reaching the server", "Collecting my settings",
+  "All set!". No settings within 15 s of subscribing shows **Code not found**; settings that don't decrypt or check
+  out show **That didn't work**. Either way, holding BOOT 5 s reopens the setup page.
+- **One use.** When the device's own login first publishes a status, the panel clears the retained settings. Cancel
+  in the panel deletes the login and the settings.
+
 ### Wi-Fi for a gifted device
 
 ```mermaid
@@ -220,19 +282,22 @@ sequenceDiagram
   participant D as Device
   participant Ph as Phone
 
-  Note over D: set up, but knows no Wi-Fi (or BOOT held 5 s)
-  D->>D: start Wi-Fi network HeartLink-XXXX,<br/>password shown on its screen
-  O->>Ph: join HeartLink-XXXX
+  Note over D: not set up, or knows no Wi-Fi (or BOOT held 5 s)
+  D->>D: start Wi-Fi network HeartLink-XXXX,<br/>show its name, password and a QR code
+  O->>Ph: scan the QR code with the camera<br/>(a standard Wi-Fi QR code: network + password)
+  Ph->>D: join HeartLink-XXXX
   Ph->>D: any web address (captive portal: DNS answers everything)
-  D-->>Ph: setup page: networks nearby, name + password form
-  O->>Ph: choose home Wi-Fi, enter its password
+  D-->>Ph: setup page: networks nearby, name + password form<br/>(+ invite code, if not set up)
+  O->>Ph: choose home Wi-Fi, enter its password (and code)
   Ph->>D: POST /save
   D->>D: store it first in the Wi-Fi list, restart
   D->>D: join home Wi-Fi, connect to the server
 ```
 
-The setup network's password is 8 digits derived from the device id, shown only on the device's own screen. The page
-closes after 10 minutes. It never shows saved passwords.
+The setup network's password is 8 digits derived from the device id, shown only on the device's own screen, in
+text and as a standard Wi-Fi QR code, `WIFI:T:WPA;S:HeartLink-XXXX;P:<password>;;` (version 1-7, medium error correction, drawn with a quiet zone on a white
+square so phone cameras read it off the dark screen). The page closes after 10 minutes. It never shows saved
+passwords.
 
 ## 7. Protocol (version 2)
 
@@ -275,10 +340,12 @@ ahead of use.
 | Topic | Payload | QoS / retain | Published by |
 |---|---|---|---|
 | `heartlink/v2/<gid>/<device>/msg` | `LinkMsg` (50 bytes) | QoS 1 | the device `<device>` (`admin` for test hearts) |
-| `heartlink/v2/<gid>/<device>/status` | `{"online":true,"name":…,"board":…,"fw":…}` | QoS 1, **retained** | the device on connect and every 30 s; the broker, as the last will (`"online":false`) |
+| `heartlink/v2/<gid>/<device>/status` | `{"online":true,"name":…,"board":…,"fw":…,"id":…}` | QoS 1, **retained** | the device on connect and every 30 s; the broker, as the last will (`"online":false`) |
+| `heartlink/enroll/<enroll id>` | `{"v":1,"iv":…,"ct":…}`: AES-256-GCM settings (base64) | QoS 1, **retained** | the admin panel, for an invite; cleared once used or cancelled |
 
-Each device subscribes to `heartlink/v2/<gid>/+/msg` and `…/+/status`. Its client id and username are its device
-id. Keepalive 30 s, clean session. The admin panel subscribes to `heartlink/v2/+/+/…` to show everything.
+`<device>` is the device's login. Each device subscribes to `heartlink/v2/<gid>/+/msg` and `…/+/status`. Its
+client id and username are its login: its device id, or for an invited device a random `hi…` name; the status's
+`id` field always carries the real device id. Keepalive 30 s, clean session. The admin panel subscribes to `heartlink/v2/+/+/…` to show everything.
 
 ### 7.4 Delivering a heart to the group
 
@@ -371,11 +438,14 @@ flowchart LR
     direction TB
     CA["ca.key / ca.crt, server.key / server.crt"]
     DYN["dynamic-security.json<br/>groups, devices, roles, hashed passwords"]
-    ADM["dynsec-admin-password.txt<br/>server.json, mosquitto.log"]
+    ADM["dynsec-admin-password.txt, enroll-password.txt<br/>server.json, mosquitto.log"]
   end
+
+  HDR["heartlink_server.h<br/>in both sketch folders (git-ignored)"]
 
   SETUP -- "certificates, config, admin password" --> DATA
   SETUP -- "config, start" --> SVC
+  SETUP -- "address, CA, invite login" --> HDR
   DUCK -- "creates" --> T1
   LAUNCH -- "starts" --> WEB
   WEB -- "page + config.json" --> BROWSER
@@ -390,8 +460,10 @@ flowchart LR
   launcher opens. Other programs on the PC can't fetch it without the token.
 - **The broker is the database.** Groups, devices and passwords live in the dynamic-security plugin; the panel
   manages them with JSON commands on `$CONTROL/dynamic-security/v1`. On first start, the plugin creates its file with
-  an `admin` account from `dynsec-admin-password.txt`. On connect, the panel adds a `heartlink-admin` role so the
-  admin may publish test hearts.
+  an `admin` account from `dynsec-admin-password.txt`. On connect, the panel makes sure of three things: a
+  `heartlink-admin` role so the admin may publish test hearts and invites; a `heartlink-enroll` role
+  (`subscribePattern heartlink/enroll/%c`); and the `heartlink-enroll` client, with the password from
+  `enroll-password.txt` (its hash is noted on the client, so the password is only reset when the file changed).
 - **Lessons from deployment** (handled by `setup-server.ps1`):
   - Mosquitto on Windows creates files readable only by the account that made them (`mosquitto_fopen` with
     `restrict_read`). The service runs as SYSTEM, so files the script makes must inherit the folder's permissions,
@@ -411,7 +483,9 @@ flowchart LR
 | A fake server | Devices trust only the private CA. The common-name check is skipped on purpose (a home device may use the PC's local address), which is safe only while `ca.key` stays private |
 | Strangers using the broker | `allow_anonymous false`; per-device 24-character random passwords; default dynsec access denies everything not granted |
 | The admin interface | Websocket listener bound to 127.0.0.1; admin password in an admin-only folder; the panel page gets it only through a one-time token |
-| Secrets in git | Nothing personal is in the repo or the sketches; device settings live in device flash, server secrets in `C:\ProgramData\HeartLink` |
+| Secrets in git | Nothing personal is in the repo; device settings live in device flash, server secrets in `C:\ProgramData\HeartLink`. `heartlink_server.h` (server address, CA, invite login) is generated into the sketch folders and git-ignored |
+| Someone with a sketch build (the invite login) | It can only subscribe to `heartlink/enroll/<its own client id>`. To find an invite it must guess a 60-bit code; to read one it needs the code (PBKDF2, 10 000 rounds, then AES-256-GCM). It can't publish anything |
+| A lost or intercepted gift card | Its code is one-use: cancel it in the panel before it's used. Once used, the settings are deleted from the broker and the code is worthless |
 | The setup page | WPA2 network with a per-device 8-digit password shown only on the device's screen; open for 10 minutes at a time |
 
 ## 10. Failure modes
@@ -428,6 +502,9 @@ flowchart LR
 | Nobody confirms within 3 s | **Not delivered** | Tap again |
 | Router can't do NAT loopback | A home device never connects | Add it again with the PC's local address under "Server address" |
 | Device set up for the wrong group | It joins the wrong group | Add it to the right group: it's moved |
+| Invite code mistyped, used or cancelled | **Code not found** | Hold BOOT 5 s and type it again; check the group in the panel |
+| Server unreachable while joining | "Can't reach the server" after a minute | Keeps retrying; joins once the server is back |
+| Sketch built without `heartlink_server.h` | **Not set up yet** (no setup screen) | Run `setup-server.ps1` and upload again, or set it up over USB |
 
 ## 11. Known limitations and future work
 
@@ -439,6 +516,10 @@ flowchart LR
   still works).
 - **Single home-hosted broker.** Its availability is the PC's. A small always-on device could take it over with the
   same config and dynamic-security file.
+- **Invites don't expire.** An unused code works until it's cancelled in the panel. An expiry date on the client
+  is a small addition.
+- **The server address is compiled into the sketch** for invites. If it changes, re-upload, or set devices up over
+  USB.
 - **Renaming a device** means adding it again (its name is stored on the device and carried in its messages).
 - **Firmware builds aren't in CI.** The drawing code is checked with `tools/preview`, and the link code was tested on
   a PC against a fake runtime. A CI job running `arduino-cli compile` for both sketches would catch core updates
