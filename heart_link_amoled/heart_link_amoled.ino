@@ -203,11 +203,13 @@ const uint16_t COL_DIMTEXT = RGB565(120, 120, 140); // grey for hints
 const uint16_t COL_ONLINE  = RGB565(90, 180, 255); // light blue
 const uint16_t COL_GOOD    = RGB565(60, 220, 110);  // green
 const uint16_t COL_BAD     = RGB565(255, 110, 70);  // orange
+const uint16_t COL_PLAIN   = RGB565(200, 200, 210); // light grey: top bar text
+const uint16_t COL_FAINT   = RGB565(55, 55, 65);    // dark grey: unlit Wi-Fi bars
 const uint8_t HEART_RGB[3] = {230, 20, 40};    // red
 const uint8_t FLASH_RGB[3] = {255, 170, 190};  // the light pink it flashes to when you send
 
 const int   HEART_X    = SCREEN_W / 2;
-const int   HEART_Y    = 235;
+const int   HEART_Y    = 245;
 const float HEART_SIZE = 95;      // pixels per maths unit
 const float BEAT_GROW  = 0.18;    // grows up to 18% bigger on a beat
 
@@ -258,6 +260,12 @@ struct View {
   int   qrSize;          // ... modules per side (0: none)
   bool  inviteSetup;     // MODE_SETUP: not set up yet, so the page also asks for an invite code
   const char *enrollHeading, *enrollDetail;   // MODE_ENROLL
+  // Top bar (MODE_RUN)
+  const char *wifiName;  // the Wi-Fi network we're on, or nullptr
+  int   wifiBars;    // its signal strength, 1-4
+  bool  hasPower;    // the power chip answered: show the battery
+  int   battery;     // battery level 0-100, or -1: no battery
+  bool  charging;    // the battery is charging
 };
 
 // A colour part way between two colours (f = 0 gives a, f = 1 gives b)
@@ -406,6 +414,58 @@ void drawInfo(const View &v) {
   if (v.inviteSetup) drawCentered("Have your invite code ready.", cx, 426 + v.oy, 2, COL_ONLINE);
 }
 
+// Top bar: the Wi-Fi network and its signal on the left, the battery on the right
+const int TOPBAR_Y = 8;        // top of its 16-pixel-high text
+const int TOPBAR_MARGIN = 30;  // from the screen's sides (its corners are rounded)
+
+void drawTopBar(const View &v) {
+  int y = TOPBAR_Y + v.oy;
+  int x = TOPBAR_MARGIN + v.ox;
+  for (int i = 0; i < 4; i++) {   // four bars, lit up to the signal strength
+    int h = 4 + i * 4;
+    gfx->fillRect(x + i * 6, y + 16 - h, 4, h, v.wifiName && i < v.wifiBars ? COL_ONLINE : COL_FAINT);
+  }
+  gfx->setTextSize(2);
+  gfx->setCursor(x + 32, y + 1);
+  if (v.wifiName) {
+    char name[16];
+    if (strlen(v.wifiName) > 13) snprintf(name, sizeof name, "%.11s..", v.wifiName);
+    else snprintf(name, sizeof name, "%s", v.wifiName);
+    gfx->setTextColor(COL_PLAIN);
+    gfx->print(name);
+  } else {
+    gfx->setTextColor(COL_DIMTEXT);
+    gfx->print("No Wi-Fi");
+  }
+
+  if (!v.hasPower) return;
+  int right = SCREEN_W - TOPBAR_MARGIN + v.ox;
+  if (v.battery < 0) {   // no battery: running from USB
+    gfx->setTextColor(COL_DIMTEXT);
+    gfx->setCursor(right - 3 * 12, y + 1);
+    gfx->print("USB");
+    return;
+  }
+  // The battery: an outline with a nub, filled to its level
+  int pctValue = v.battery > 100 ? 100 : v.battery;
+  int bw = 28, bh = 16, bx = right - bw - 3, by = y;
+  uint16_t level = v.charging ? COL_GOOD : v.battery <= 20 ? COL_BAD : COL_PLAIN;
+  gfx->drawRoundRect(bx, by, bw, bh, 3, COL_PLAIN);
+  gfx->fillRect(bx + bw, by + 5, 3, 6, COL_PLAIN);
+  int fill = (bw - 4) * pctValue / 100;
+  if (fill > 0) gfx->fillRect(bx + 2, by + 2, fill, bh - 4, level);
+  if (v.charging) {   // a lightning bolt across it
+    int mx = bx + bw / 2;
+    gfx->fillTriangle(mx + 3, by - 1, mx - 5, by + 9, mx, by + 9, COL_TEXT);
+    gfx->fillTriangle(mx - 3, by + bh + 1, mx + 5, by + 7, mx, by + 7, COL_TEXT);
+  }
+  char pct[6];
+  snprintf(pct, sizeof pct, "%d%%", pctValue);
+  gfx->setTextColor(v.battery <= 20 && !v.charging ? COL_BAD : COL_PLAIN);
+  gfx->setCursor(bx - 6 - (int)strlen(pct) * 12, y + 1);
+  gfx->print(pct);
+}
+
 void drawView(const View &v) {
   if (v.mode != MODE_RUN) {
     drawInfo(v);
@@ -413,6 +473,7 @@ void drawView(const View &v) {
   }
   gfx->fillScreen(COL_BG);
   int cx = SCREEN_W / 2 + v.ox;
+  drawTopBar(v);
 
   // Top: can we reach the others? (by name with one other device, by count with more)
   char status[40];
@@ -433,16 +494,16 @@ void drawView(const View &v) {
   uint16_t bw, bh;
   gfx->getTextBounds(status, 0, 0, &bx, &by, &bw, &bh);
   int sx = cx - (bw + 18) / 2;
-  gfx->fillCircle(sx + 5, 31 + v.oy, 5, statusColor);
-  gfx->setCursor(sx + 18, 24 + v.oy);
+  gfx->fillCircle(sx + 5, 45 + v.oy, 5, statusColor);
+  gfx->setCursor(sx + 18, 38 + v.oy);
   gfx->setTextColor(statusColor);
   gfx->print(status);
 
-  if (v.beating && v.showText) drawCentered(MESSAGE, cx, 54 + v.oy, 4, COL_TEXT);
+  if (v.beating && v.showText) drawCentered(MESSAGE, cx, 64 + v.oy, 4, COL_TEXT);
   if (v.beating && v.fromName && v.fromName[0]) {
     char from[24];
     snprintf(from, sizeof from, "from %s", v.fromName);
-    drawCentered(from, cx, 90 + v.oy, 2, COL_SHINE);
+    drawCentered(from, cx, 100 + v.oy, 2, COL_SHINE);
   }
 
   // The heart: beats when one arrives or when you tap, breathes gently otherwise
@@ -534,6 +595,12 @@ void drawScene(float value, bool) {
   v.ring = demo == 1 ? 0.35f : -1;
   v.ringX = 250;
   v.ringY = 300;
+  const char *wifi[] = {"HomeNet", "Sam's iPhone", "A-very-long-network-name", nullptr};
+  v.wifiName = demo < 4 ? wifi[demo] : nullptr;
+  v.wifiBars = 4 - demo;
+  v.hasPower = true;
+  v.battery = demo == 0 ? 76 : demo == 1 ? 42 : demo == 2 ? -1 : 12;
+  v.charging = demo == 1;
   for (auto &s : sparks) s.alive = false;
   if (demo == 1) {
     for (int i = 0; i < 10; i++) {
@@ -1735,6 +1802,51 @@ bool i2cPresent(uint8_t addr) {
   return Wire.endTransmission() == 0;
 }
 
+// ---- Battery (AXP2101 power chip) and Wi-Fi, for the top bar ----
+// Registers as in the XPowersLib library that Waveshare's examples use.
+#define POWER_ADDR 0x34
+bool powerChip = false;
+int batteryLevel = -1;     // 0-100, or -1: no battery
+bool batteryCharging = false;
+char wifiName[33];
+int wifiBars = 0;          // 0: not on Wi-Fi
+
+void powerBegin() {
+  powerChip = i2cPresent(POWER_ADDR);
+  if (!powerChip) {
+    Serial.println("Power chip not found: no battery level");
+    return;
+  }
+  i2cWrite(POWER_ADDR, 0x68, i2cRead(POWER_ADDR, 0x68) | 0x01);   // battery detection on
+  i2cWrite(POWER_ADDR, 0x30, i2cRead(POWER_ADDR, 0x30) | 0x01);   // battery voltage measurement on
+}
+
+void powerRead() {
+  if (!powerChip) return;
+  uint8_t status1 = i2cRead(POWER_ADDR, 0x00), status2 = i2cRead(POWER_ADDR, 0x01);
+  batteryCharging = (status2 >> 5) == 0x01;
+  if (!(status1 & 0x08)) {   // no battery connected
+    batteryLevel = -1;
+    return;
+  }
+  int level = i2cRead(POWER_ADDR, 0xA4);   // the chip's fuel gauge, in %
+  if (level > 100) {   // not ready yet: estimate from the voltage (3.3 V empty, 4.15 V full)
+    int mv = ((i2cRead(POWER_ADDR, 0x34) & 0x1F) << 8) | i2cRead(POWER_ADDR, 0x35);
+    level = constrain(map(mv, 3300, 4150, 0, 100), 0, 100);
+  }
+  batteryLevel = level;
+}
+
+void wifiRead() {
+  if (WiFi.status() != WL_CONNECTED) {
+    wifiBars = 0;
+    return;
+  }
+  snprintf(wifiName, sizeof wifiName, "%s", WiFi.SSID().c_str());
+  int rssi = WiFi.RSSI();
+  wifiBars = rssi > -55 ? 4 : rssi > -65 ? 3 : rssi > -75 ? 2 : 1;
+}
+
 // The screen and touch chip are held in reset by pins 0-2 of the IO expander.
 // Pulse them low, then high, to start both chips (as Waveshare's examples do).
 void releaseResets() {
@@ -1995,6 +2107,7 @@ void setup() {
   }
   wake(millis());
 
+  powerBegin();
   if (chimeBegin()) Serial.println("Speaker ready");
   else Serial.println(CHIME_VOLUME > 0 ? "Speaker failed to start: no chime" : "Chime turned off");
 
@@ -2065,9 +2178,25 @@ void loop() {
   lastFrame = now;
   if (brightness == 0) return;   // screen off: nothing to draw
 
+  // Battery every 5 s, Wi-Fi every second
+  static unsigned long lastPowerMs = 0, lastWifiMs = 0;
+  if (lastPowerMs == 0 || now - lastPowerMs >= 5000) {
+    lastPowerMs = now;
+    powerRead();
+  }
+  if (lastWifiMs == 0 || now - lastWifiMs >= 1000) {
+    lastWifiMs = now;
+    wifiRead();
+  }
+
   View v = {};
   v.now = now;
   v.mode = portalActive ? MODE_SETUP : cfg.ok ? MODE_RUN : enrolling() ? MODE_ENROLL : MODE_UNSET;
+  v.wifiName = wifiBars ? wifiName : nullptr;
+  v.wifiBars = wifiBars;
+  v.hasPower = powerChip;
+  v.battery = batteryLevel;
+  v.charging = batteryCharging;
   v.deviceId = myId;
   v.apName = apName;
   v.apPass = apPass;
