@@ -423,14 +423,16 @@ flowchart LR
   subgraph SCRIPTS["heart_link_server/ (run as Administrator)"]
     direction TB
     SETUP["setup-server.ps1"]
-    LAUNCH["admin-panel.ps1"]
+    LAUNCH["admin-panel.ps1 -Install"]
     DUCK["duckdns-updater.ps1"]
   end
 
   subgraph PC["Windows PC"]
     direction TB
     SVC["Mosquitto service<br/>:8883 TLS 1.2+ (devices)<br/>:8884 websocket, 127.0.0.1 (panel)<br/>dynamic-security plugin"]
-    WEB["http://localhost:8899<br/>serves admin/, one-time token"]
+    TASKP["Task: Heart Link admin panel<br/>at start-up, as SYSTEM"]
+    WEB["http://localhost:8899<br/>serves admin/, token per start"]
+    LNK["Desktop / Start menu shortcut<br/>Heart Link Admin"]
     BROWSER["Admin panel in Edge / Chrome"]
     T1["Task: DuckDNS update, 5 min"]
   end
@@ -448,7 +450,10 @@ flowchart LR
   SETUP -- "config, start" --> SVC
   SETUP -- "address, CA, invite login" --> HDR
   DUCK -- "creates" --> T1
-  LAUNCH -- "starts" --> WEB
+  LAUNCH -- "copies the panel, creates" --> TASKP
+  LAUNCH -- "creates" --> LNK
+  TASKP -- "runs" --> WEB
+  LNK -- "opens, with the token" --> BROWSER
   WEB -- "page + config.json" --> BROWSER
   BROWSER -- "dynsec commands, live topics" --> SVC
   SVC -- "reads / saves" --> DATA
@@ -457,8 +462,15 @@ flowchart LR
 - **No extra software.** Mosquitto 2.1's built-in websockets don't serve files, so `admin-panel.ps1` serves the
   panel's static files with .NET's `HttpListener` on `localhost` (a secure context, which Web Serial needs). All
   logic runs in the page, which talks to Mosquitto directly; the MQTT client (mqtt.js 5.10.4, MIT) is vendored.
-- **The panel gets the admin password** from `config.json`, served only with a random token that is in the URL the
-  launcher opens. Other programs on the PC can't fetch it without the token.
+- **Always on.** `admin-panel.ps1 -Install` copies the panel to `C:\ProgramData\HeartLink\panel` (only
+  administrators can change it, which matters because it runs as SYSTEM) and registers a scheduled task that serves
+  it from start-up, with no time limit and a restart if it stops. Without installing, `admin-panel.ps1` serves it
+  while its window is open.
+- **The panel gets the admin password** from `config.json`, served only with a random token in the page's link. The
+  token is new each time the server starts; the background server writes it to `panel\launch\token.txt`, which the
+  installing user can read (without elevation), so the shortcut opens the right link. Other programs and users can't
+  fetch the config without the token, requests from other machines are refused, and `config.json` is re-read on
+  each request, so re-running `setup-server.ps1` needs no restart.
 - **The broker is the database.** Groups, devices and passwords live in the dynamic-security plugin; the panel
   manages them with JSON commands on `$CONTROL/dynamic-security/v1`. On first start, the plugin creates its file with
   an `admin` account from `dynsec-admin-password.txt`. On connect, the panel makes sure of three things: a

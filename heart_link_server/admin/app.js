@@ -140,11 +140,12 @@ async function start() {
   const token = new URLSearchParams(location.search).get('t');
   try {
     const r = await fetch('/config.json?t=' + encodeURIComponent(token || ''), { cache: 'no-store' });
-    if (!r.ok) throw new Error(r.status === 403 ? 'Open the panel from admin-panel.ps1 (the link it opens).' : 'HTTP ' + r.status);
+    // The link changes each time the panel starts, e.g. after the PC restarts
+    if (!r.ok) throw new Error(r.status === 403 ? 'this link is out of date. Open the panel with the "Heart Link Admin" shortcut (or admin-panel.ps1).' : 'HTTP ' + r.status);
     state.cfg = await r.json();
   } catch (e) {
     setConn('bad', 'Not connected: ' + e.message);
-    $('#groups').replaceChildren(h('p', { class: 'empty' }, 'Start the panel with admin-panel.ps1 on the server PC.'));
+    $('#groups').replaceChildren(h('p', { class: 'empty' }, 'Open the panel with the "Heart Link Admin" shortcut on the server PC.'));
     return;
   }
   connect();
