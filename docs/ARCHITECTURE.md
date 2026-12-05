@@ -268,7 +268,8 @@ sequenceDiagram
 - **Pairing is the group.** Every invite in a group carries the same group id and key, so the devices know each
   other as soon as they join; it doesn't matter which device gets which card.
 - **The device's states** on screen: "Connecting to Wi-Fi", "Reaching the server", "Collecting my settings",
-  "All set!". No settings within 15 s of subscribing shows **Code not found**; settings that don't decrypt or check
+  "All set!". If it can't connect, it says why ("Server name not found" with the name, "No answer from the server",
+  "Not my server", "The server refused my login") and keeps trying. No settings within 15 s of subscribing shows **Code not found**; settings that don't decrypt or check
   out show **That didn't work**. Either way, holding BOOT 5 s reopens the setup page.
 - **One use.** When the device's own login first publishes a status, the panel clears the retained settings. Cancel
   in the panel deletes the login and the settings.
@@ -503,7 +504,7 @@ flowchart LR
 | Router can't do NAT loopback | A home device never connects | Add it again with the PC's local address under "Server address" |
 | Device set up for the wrong group | It joins the wrong group | Add it to the right group: it's moved |
 | Invite code mistyped, used or cancelled | **Code not found** | Hold BOOT 5 s and type it again; check the group in the panel |
-| Server unreachable while joining | "Can't reach the server" after a minute | Keeps retrying; joins once the server is back |
+| Server unreachable while joining | **Can't connect**, with the reason: server name not found (and the name), no answer, not my server (certificate), login refused | Keeps retrying; joins once the cause is fixed. The reason comes from esp-mqtt's error event (esp-tls error code, certificate check, CONNACK code), and is also printed to the Serial Monitor with what to check; a set-up device prints it too (`Internet: can't connect to …`) |
 | Sketch built without `heartlink_server.h` | **Not set up yet** (no setup screen) | Run `setup-server.ps1` and upload again, or set it up over USB |
 
 ## 11. Known limitations and future work

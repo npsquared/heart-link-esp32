@@ -181,6 +181,10 @@ struct LinkSummary {
 };
 
 enum SendState { SEND_IDLE, SEND_PENDING, SEND_DELIVERED, SEND_PARTIAL, SEND_FAILED };
+// Why a connection to the server failed (see serverProblem())
+enum ServerProblem : uint8_t { PROBLEM_NONE, PROBLEM_NAME, PROBLEM_NO_ANSWER, PROBLEM_CLOSED, PROBLEM_SECURE,
+                               PROBLEM_CERT, PROBLEM_LOGIN, PROBLEM_REFUSED };
+
 // ==== LINK TYPES END ====
 
 // ==== SCENE START ====
@@ -350,7 +354,8 @@ void drawQr(int cx, int top, int box, const uint8_t *modules, int size) {
 int drawWrapped(const char *text, int cx, int y, int size, uint16_t color, int maxChars) {
   char line[48];
   while (*text) {
-    int len = strlen(text);
+    const char *nl = strchr(text, '\n');   // a line break forces a new line
+    int len = nl ? nl - text : strlen(text);
     int take = len;
     if (len > maxChars) {
       take = maxChars;
@@ -364,6 +369,7 @@ int drawWrapped(const char *text, int cx, int y, int size, uint16_t color, int m
     y += 12 * size;
     text += take;
     while (*text == ' ') text++;
+    if (*text == '\n') text++;
   }
   return y;
 }
@@ -498,13 +504,14 @@ void drawScene(float value, bool) {
   int demo = value;
   View v = {};
   v.now = 10000;
-  v.mode = demo == 4 ? MODE_UNSET : demo == 5 ? MODE_SETUP : demo == 6 ? MODE_ENROLL : MODE_RUN;
+  v.mode = demo == 4 ? MODE_UNSET : demo == 5 ? MODE_SETUP : demo >= 6 ? MODE_ENROLL : MODE_RUN;
   static uint8_t qr[45 * 45];
   v.qrSize = previewQr("WIFI:T:WPA;S:HeartLink-2B4C;P:40718823;;", qr);
   v.qr = qr;
   v.inviteSetup = true;
-  v.enrollHeading = "Code not found";
-  v.enrollDetail = "Check the invite code: hold BOOT 5 s to enter it again.";
+  v.enrollHeading = demo == 7 ? "Can't connect" : "Code not found";
+  v.enrollDetail = demo == 7 ? "Server name not found:\nyourname.duckdns.org\nTrying again."
+                             : "Check the invite code: hold BOOT 5 s to enter it again.";
   v.deviceId = "hl3c84271a2b4c";
   v.apName = "HeartLink-2B4C";
   v.apPass = "40718823";
@@ -973,9 +980,71 @@ bool parseDeviceId(const char *id, size_t len, uint8_t *mac) {
 }
 
 // Runs in the MQTT client's task
+// Why a connection to the server failed, from esp-mqtt's error event
+ServerProblem serverProblem(esp_mqtt_event_handle_t e) {
+  // esp-tls error codes (esp_tls_errors.h)
+  const esp_err_t CANNOT_RESOLVE_HOSTNAME = 0x8001, CANNOT_CREATE_SOCKET = 0x8002, FAILED_CONNECT_TO_HOST = 0x8004,
+                  CONNECTION_TIMEOUT = 0x8006, TCP_CLOSED_FIN = 0x8008;
+  if (!e || !e->error_handle) return PROBLEM_NONE;
+  const esp_mqtt_error_codes_t *h = e->error_handle;
+  if (h->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED) {
+    bool login = h->connect_return_code == MQTT_CONNECTION_REFUSE_BAD_USERNAME ||
+                 h->connect_return_code == MQTT_CONNECTION_REFUSE_NOT_AUTHORIZED;
+    return login ? PROBLEM_LOGIN : PROBLEM_REFUSED;
+  }
+  if (h->error_type != MQTT_ERROR_TYPE_TCP_TRANSPORT) return PROBLEM_NONE;
+  switch (h->esp_tls_last_esp_err) {
+    case CANNOT_RESOLVE_HOSTNAME: return PROBLEM_NAME;
+    case CANNOT_CREATE_SOCKET:
+    case FAILED_CONNECT_TO_HOST:
+    case CONNECTION_TIMEOUT: return PROBLEM_NO_ANSWER;
+    case TCP_CLOSED_FIN: return PROBLEM_CLOSED;
+    default: break;
+  }
+  if (h->esp_tls_cert_verify_flags) return PROBLEM_CERT;
+  return h->esp_tls_last_esp_err ? PROBLEM_SECURE : PROBLEM_NO_ANSWER;
+}
+
+// For the screen
+const char *problemText(ServerProblem p) {
+  switch (p) {
+    case PROBLEM_NAME: return "Server name not found:";   // followed by the name
+    case PROBLEM_NO_ANSWER: return "No answer from the server. Is it on?";
+    case PROBLEM_CLOSED: return "The server hung up.";
+    case PROBLEM_SECURE: return "Secure connection failed.";
+    case PROBLEM_CERT: return "Not my server: its certificate is wrong.";
+    case PROBLEM_LOGIN: return "The server refused my login.";
+    case PROBLEM_REFUSED: return "The server turned me away.";
+    default: return "";
+  }
+}
+
+// For the Serial Monitor: what went wrong, and what to check
+const char *problemAdvice(ServerProblem p) {
+  switch (p) {
+    case PROBLEM_NAME: return "Server name not found. Check the name (setup-server.ps1 -HostName, or the device's server address).";
+    case PROBLEM_NO_ANSWER: return "No answer. Check the PC is on, Mosquitto is running, and the port is forwarded.";
+    case PROBLEM_CLOSED: return "The server hung up. Its mosquitto.log says why.";
+    case PROBLEM_SECURE: return "The secure connection failed. See the server's mosquitto.log.";
+    case PROBLEM_CERT: return "The server's certificate isn't from the authority I know. Upload the sketch again, or set the device up again.";
+    case PROBLEM_LOGIN: return "The server refused my login. Set the device up again in the admin panel.";
+    case PROBLEM_REFUSED: return "The server turned me away. Its mosquitto.log says why.";
+    default: return "";
+  }
+}
+
+ServerProblem internetProblem = PROBLEM_NONE;   // last one reported, so it's printed once
+
 void onMqttEvent(void *, esp_event_base_t, int32_t id, void *data) {
   esp_mqtt_event_handle_t e = (esp_mqtt_event_handle_t)data;
-  if (id == MQTT_EVENT_CONNECTED) {
+  if (id == MQTT_EVENT_ERROR) {
+    ServerProblem p = serverProblem(e);
+    if (p != PROBLEM_NONE && p != internetProblem && WiFi.status() == WL_CONNECTED) {
+      Serial.printf("Internet: can't connect to %s:%u. %s\n", cfg.host, cfg.port, problemAdvice(p));
+    }
+    if (p != PROBLEM_NONE) internetProblem = p;
+  } else if (id == MQTT_EVENT_CONNECTED) {
+    internetProblem = PROBLEM_NONE;
     mqttConnected = true;
     esp_mqtt_client_subscribe_single(mqtt, groupMsgTopic, 1);
     esp_mqtt_client_subscribe_single(mqtt, groupStatusTopic, 1);
@@ -1256,6 +1325,7 @@ char enrollClientId[32], enrollTopic[48];
 esp_mqtt_client_handle_t enrollMqtt = nullptr;
 char enrollBuf[8192];
 volatile int enrollLen = -1;       // set by the MQTT task when the settings arrive
+volatile ServerProblem enrollProblem = PROBLEM_NONE;   // why the server can't be reached, if known
 
 // A code as typed: capitals, no dashes or spaces, O -> 0, I and L -> 1
 int normalizeInvite(const char *in, char *out, size_t size) {
@@ -1329,7 +1399,23 @@ bool decryptInvite(const char *blob, const char *code, String &json) {
 // Runs in the MQTT client's task
 void onEnrollEvent(void *, esp_event_base_t, int32_t id, void *data) {
   esp_mqtt_event_handle_t e = (esp_mqtt_event_handle_t)data;
-  if (id == MQTT_EVENT_CONNECTED) {
+  if (id == MQTT_EVENT_ERROR) {
+    ServerProblem p = serverProblem(e);
+    // (attempts before Wi-Fi is up fail too: those don't count)
+    if (p != PROBLEM_NONE && enrollState == ENROLL_SERVER && WiFi.status() == WL_CONNECTED) {
+#if HAVE_SERVER_CONFIG
+      if (p != enrollProblem) {
+        // The shared invite login is made by the admin panel, from setup-server.ps1's password
+        const char *advice = p == PROBLEM_LOGIN
+          ? "The server refused the invite login. Open the admin panel once (it creates the login), or run setup-server.ps1 again and upload the sketch again."
+          : problemAdvice(p);
+        Serial.printf("Invite: can't connect to %s:%u. %s\n", HL_SERVER_HOST, (unsigned)HL_SERVER_PORT, advice);
+      }
+#endif
+      enrollProblem = p;
+    }
+  } else if (id == MQTT_EVENT_CONNECTED) {
+    enrollProblem = PROBLEM_NONE;
     esp_mqtt_client_subscribe_single(enrollMqtt, enrollTopic, 1);
     enrollState = ENROLL_WAITING;
     enrollSinceMs = millis();
@@ -1383,6 +1469,7 @@ bool enrollBegin() {
 void enrollPoll(unsigned long now) {
   if (enrollState == ENROLL_NONE || enrollState == ENROLL_DONE) return;
   if (enrollState == ENROLL_WIFI && WiFi.status() == WL_CONNECTED) {
+    enrollProblem = PROBLEM_NONE;
     enrollState = ENROLL_SERVER;
     enrollSinceMs = now;
   }
@@ -1415,9 +1502,22 @@ void enrollText(unsigned long now, const char *&heading, const char *&detail) {
     case ENROLL_WIFI:
       detail = slow ? "Can't join the Wi-Fi. Hold BOOT 5 s to check it." : "Connecting to Wi-Fi";
       break;
-    case ENROLL_SERVER:
-      detail = slow ? "Can't reach the server. Is it on?" : "Reaching the server";
+    case ENROLL_SERVER: {
+      ServerProblem p = enrollProblem;
+      if (p == PROBLEM_NONE) {
+        detail = slow ? "Can't reach the server. Is it on?" : "Reaching the server";
+        break;
+      }
+      // Say why, as soon as we know. It keeps trying.
+      static char why[128];
+#if HAVE_SERVER_CONFIG
+      if (p == PROBLEM_NAME) snprintf(why, sizeof why, "%s\n%s\nTrying again.", problemText(p), HL_SERVER_HOST);
+      else snprintf(why, sizeof why, "%s\nTrying again.", problemText(p));
+#endif
+      heading = "Can't connect";
+      detail = why;
       break;
+    }
     case ENROLL_WAITING:
       detail = "Collecting my settings";
       break;
