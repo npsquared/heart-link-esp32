@@ -194,7 +194,7 @@ enum ServerProblem : uint8_t { PROBLEM_NONE, PROBLEM_NAME, PROBLEM_NO_ANSWER, PR
 // they look deep black and use almost no power.
 
 // ---- SETTING: the message ----
-const char *MESSAGE = "Hi back! \x03";   // blinks while a heart beats (\x03 is a heart; 15 characters fit)
+const char *MESSAGE = "XoXo \x03";   // blinks while a heart beats (\x03 is a heart; 15 characters fit)
 
 const uint16_t COL_BG      = RGB565(0, 0, 0);
 const uint16_t COL_TEXT    = RGB565(255, 220, 0);   // yellow
