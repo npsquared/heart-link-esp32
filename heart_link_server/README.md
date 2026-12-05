@@ -122,15 +122,22 @@ canyouseeme.org. It should say "Success".
 
 ## 4. The admin panel
 
-In Administrator PowerShell, in this folder:
+Install it once, in Administrator PowerShell, in this folder:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\admin-panel.ps1
+powershell -ExecutionPolicy Bypass -File .\admin-panel.ps1 -Install
 ```
 
-It opens the panel in your browser at `http://localhost:8899`. Keep the PowerShell window open while you use it;
-press Ctrl+C there when you're done. If your default browser isn't Edge or Chrome, copy the link it prints into
-Edge or Chrome.
+From then on it runs in the background on this PC, starting with Windows, and you open it with the **Heart Link
+Admin** shortcut on your desktop or in the Start menu: no PowerShell window to keep open. It opens in your default
+browser; if that isn't Edge or Chrome, copy the address into Edge or Chrome. The panel can only be opened on this
+PC.
+
+- **After updating** (`git pull`), run the same `-Install` command again: the background copy is updated.
+- **To remove it:** `admin-panel.ps1 -Uninstall`.
+- **Just once, without installing:** run `admin-panel.ps1` with no options. It opens the panel; keep that window
+  open while you use it, and press Ctrl+C there when you're done.
+- **After the PC restarts**, a panel tab left open says its link is out of date: open it again with the shortcut.
 
 | To... | Do this |
 |---|---|
@@ -199,13 +206,16 @@ The old `secrets.h` files in the sketch folders aren't used any more; you can de
 
 | Symptom | Fix |
 |---|---|
+| The shortcut says the panel isn't running | In Administrator PowerShell: `Start-ScheduledTask 'Heart Link admin panel'`. Its log is `C:\ProgramData\HeartLink\panel\panel.log`. If it still won't start, run `admin-panel.ps1 -Install` again |
+| The panel says "this link is out of date" | The panel restarted (for example, the PC did). Open it with the **Heart Link Admin** shortcut |
 | The panel says "Not connected to the broker" | Check the Mosquitto service is running (`Get-Service mosquitto`), and that setup-server.ps1 finished without errors |
 | "The port is in use by another program" or "Failed to open serial port" | Close the Arduino IDE completely (not just its Serial Monitor) and any other tab showing the panel: only one program can use the port at a time |
 | "Choose USB port" shows no device, or "the device did not answer" | Use a data USB cable, pick the port called "USB JTAG/serial debug unit", and check the device runs the version 2 sketch |
 | A device at home never comes online, but devices elsewhere do | Some routers can't reach the home's own internet name from inside the home. Add that device again, and under **Server address (advanced)** enter this PC's local address (e.g. `192.168.1.20`) |
 | A device elsewhere can't connect, but home ones can | The port forward or DuckDNS isn't working. Check `C:\ProgramData\HeartLink\duckdns-last.txt` says OK, and check the port from outside (step 3) |
 | A gifted device says "Can't join the Wi-Fi" | Hold BOOT for 5 seconds, then choose the Wi-Fi and type its password again (2.4 GHz networks only). Enter the invite code again too |
-| A gifted device says "Can't reach the server" | Your PC is off, or the port forward or DuckDNS isn't working (see the next rows). It keeps trying |
+| A gifted device says "Can't connect", then why | It keeps trying, and says why: **Server name not found** (with the name it looked up: check it matches your DuckDNS name; if not, run `setup-server.ps1` with the right `-HostName` and upload again), **No answer from the server** (the PC is off, Mosquitto isn't running, or the port isn't forwarded), **Not my server** (the certificate authority changed since the sketch was uploaded: upload again), **The server refused my login** (open the admin panel once, which creates the invite login; or run `setup-server.ps1` again and upload again). The Serial Monitor prints the same, with what to check |
+| A set-up device stays "searching" | Its Serial Monitor says why it can't reach the server, as a line starting `Internet: can't connect to` |
 | A gifted device says "Code not found" | The code was mistyped, cancelled or already used. Check the group in the panel: an unused code shows as "Invite not used yet". Hold BOOT for 5 seconds and enter it again |
 | A gifted device says "That didn't work" | Its settings were damaged. **Cancel** the invite in the panel, make a new one, and enter the new code |
 | **Invite devices** says to run setup-server.ps1 again | You set up the server before invite codes existed: run `setup-server.ps1` again, restart the panel, and upload the sketches again |
@@ -231,6 +241,6 @@ The old `secrets.h` files in the sketch folders aren't used any more; you can de
 - **Starting over:** `setup-server.ps1 -NewCertificateAuthority` makes a new certificate authority. Every device
   then needs adding again in the panel.
 - **Undo everything:** put back `C:\Program Files\mosquitto\mosquitto.conf.original` as `mosquitto.conf`. Then
-  remove the firewall rule "Heart Link MQTT (TCP 8883)", the scheduled tasks "Heart Link DuckDNS update" and
-  "Heart Link UPnP forward", the router's port forward, and `C:\ProgramData\HeartLink`. To remove a UPnP
+  run `admin-panel.ps1 -Uninstall`, and remove the firewall rule "Heart Link MQTT (TCP 8883)", the scheduled tasks
+  "Heart Link DuckDNS update" and "Heart Link UPnP forward", the router's port forward, and `C:\ProgramData\HeartLink`. To remove a UPnP
   forward: `(New-Object -ComObject HNetCfg.NATUPnP).StaticPortMappingCollection.Remove(8883, 'TCP')`.

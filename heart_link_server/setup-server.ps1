@@ -301,8 +301,8 @@ if (-not $forwarded) {
   Write-Host "Make sure TCP port $Port is forwarded on your router to this PC (or run this again with -UPnP)."
 }
 Write-Host 'Upload the sketches again, so they include the new heartlink_server.h (needed for invite codes).'
-Write-Host 'Next: open the admin panel to create groups and set up devices:'
-Write-Host '    powershell -ExecutionPolicy Bypass -File .\admin-panel.ps1'
+Write-Host 'Next: install the admin panel (once; it then runs in the background, with a desktop shortcut):'
+Write-Host '    powershell -ExecutionPolicy Bypass -File .\admin-panel.ps1 -Install'
 Write-Host 'Devices still on version 1 firmware can no longer connect: upload the new sketches and set them up in the panel.'
 
 Write-Host 'See heart_link_server\README.md for the details.'
