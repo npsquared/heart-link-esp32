@@ -212,6 +212,7 @@ const int   HEART_X    = SCREEN_W / 2;
 const int   HEART_Y    = 245;
 const float HEART_SIZE = 95;      // pixels per maths unit
 const float BEAT_GROW  = 0.18;    // grows up to 18% bigger on a beat
+const float TAP_AREA   = 1.25;    // taps count on the heart or close around it: a heart 25% bigger
 
 const unsigned long SPARK_LIFE_MS = 1400;   // how long a floating heart lasts
 const int MAX_SPARKS = 24;
@@ -229,7 +230,8 @@ Spark sparks[MAX_SPARKS];
 enum LinkStatus : uint8_t { LINK_NONE, LINK_ONLINE, LINK_NEARBY };
 
 // What the bottom line says about the last heart we sent
-enum Footer : uint8_t { FOOT_HINT, FOOT_SENDING, FOOT_DELIVERED, FOOT_PARTIAL, FOOT_FAILED, FOOT_HOLD };
+enum Footer : uint8_t { FOOT_HINT, FOOT_SENDING, FOOT_DELIVERED, FOOT_PARTIAL, FOOT_FAILED, FOOT_HOLD,
+                        FOOT_AGAIN, FOOT_ON_HEART };
 
 // What the whole screen shows
 enum Mode : uint8_t { MODE_RUN, MODE_UNSET, MODE_SETUP, MODE_ENROLL };
@@ -298,6 +300,13 @@ void drawCentered(const char *text, int x, int y, int size, uint16_t color) {
 bool insideHeart(float x, float y) {
   float a = x * x + y * y - 1;
   return a * a * a - x * x * y * y * y <= 0;
+}
+
+// Is (x, y) on the heart, or close around it? Taps near the edges of the
+// screen, where fingers rest when you hold the device, don't count.
+bool onHeart(int x, int y) {
+  float size = HEART_SIZE * TAP_AREA;
+  return insideHeart((x - HEART_X) / size, -(y - HEART_Y - HEART_SIZE * 0.12f) / size);
 }
 
 void drawHeart(int cx, int cy, float size, uint16_t color) {
@@ -517,7 +526,9 @@ void drawView(const View &v) {
   drawSparks(v.now);
 
   switch (v.footer) {
-    case FOOT_HINT:      drawCentered("Tap to send a heart", cx, 384 + v.oy, 2, COL_DIMTEXT); break;
+    case FOOT_HINT:      drawCentered("Double-tap to send a heart", cx, 384 + v.oy, 2, COL_DIMTEXT); break;
+    case FOOT_AGAIN:     drawCentered("Tap again to send", cx, 384 + v.oy, 2, COL_TEXT); break;
+    case FOOT_ON_HEART:  drawCentered("Double-tap the heart", cx, 384 + v.oy, 2, COL_TEXT); break;
     case FOOT_SENDING:   drawCentered("Sending...", cx, 384 + v.oy, 2, COL_TEXT); break;
     case FOOT_DELIVERED:
       if (v.acked > 1) {
@@ -560,12 +571,14 @@ int previewQr(const char *text, uint8_t *modules) {
 // 1 = just tapped, in a group of 3 linked over the internet (heart lit up, ring
 // and hearts floating up), 2 = a heart arrived from Sam, 3 = Sam is out of
 // reach, 4 = not set up yet, 5 = setup with a QR code (a gift, so it asks for
-// an invite code), 6 = joining with an invite code, but the code wasn't found.
+// an invite code), 6 = joining with an invite code, but the code wasn't found,
+// 7 = can't reach the server, 8 = one tap on the heart ("Tap again"),
+// 9 = a tap beside the heart.
 void drawScene(float value, bool) {
   int demo = value;
   View v = {};
   v.now = 10000;
-  v.mode = demo == 4 ? MODE_UNSET : demo == 5 ? MODE_SETUP : demo >= 6 ? MODE_ENROLL : MODE_RUN;
+  v.mode = demo == 4 ? MODE_UNSET : demo == 5 ? MODE_SETUP : demo == 6 || demo == 7 ? MODE_ENROLL : MODE_RUN;
   static uint8_t qr[45 * 45];
   v.qrSize = previewQr("WIFI:T:WPA;S:HeartLink-2B4C;P:40718823;;", qr);
   v.qr = qr;
@@ -601,6 +614,13 @@ void drawScene(float value, bool) {
   v.hasPower = true;
   v.battery = demo == 0 ? 76 : demo == 1 ? 42 : demo == 2 ? -1 : 12;
   v.charging = demo == 1;
+  if (demo >= 8) {
+    v.footer = demo == 8 ? FOOT_AGAIN : FOOT_ON_HEART;
+    v.beat = demo == 8 ? 0.35f : 0;
+    v.wifiName = "HomeNet";
+    v.wifiBars = 3;
+    v.battery = 76;
+  }
   for (auto &s : sparks) s.alive = false;
   if (demo == 1) {
     for (int i = 0; i < 10; i++) {
@@ -2006,12 +2026,21 @@ const unsigned long TOUCH_EVERY_MS = 20;     // check the touch chip 50 times a 
 const unsigned long BEAT_MS = 1000;          // 60 beats per minute
 const unsigned long BLINK_MS = 500;
 const unsigned long RESULT_SHOW_MS = 2500;   // how long "Delivered" etc. stay up
-const unsigned long MIN_TAP_GAP_MS = 150;    // ignore taps closer together than this
+const unsigned long TAP_MAX_MS = 400;        // a tap: the finger lifts within this (longer: just holding)
+const int TAP_SLIDE_PX = 25;                 // ... and slides less than this (more: a swipe or a grip)
+const unsigned long DOUBLE_TAP_MS = 600;     // the second tap must start within this of the first ending
+const unsigned long MISSED_HINT_MS = 1500;   // how long "Double-tap the heart" shows after a tap beside it
 const unsigned long TAP_BEAT_MS = 700;       // the single "lub-dub" when you send
 const unsigned long FLASH_MS = 450;          // how long the heart stays lit up
 const unsigned long RING_MS = 600;           // how long the ring takes to spread and fade
 
-unsigned long lastFrame = 0, lastTouchCheck = 0, lastTapMs = 0;
+unsigned long lastFrame = 0, lastTouchCheck = 0;
+unsigned long touchDownMs = 0;  // when the finger went down
+int touchX = 0, touchY = 0;     // and where
+bool touchSlid = false;         // it has moved too far for a tap
+bool tapWaiting = false;        // one tap on the heart: waiting for the second
+unsigned long firstTapMs = 0;   // when that first tap ended
+unsigned long missedHeartMs = 0;   // when a tap last landed beside the heart (0: never)
 unsigned long beatStart = 0;
 unsigned long lastSendMs = 0;   // when we last sent a heart (for the feedback)
 int sendX = 0, sendY = 0;       // and where: the tap, or the middle of the heart
@@ -2084,6 +2113,32 @@ void sendFrom(int x, int y, unsigned long now, const char *how) {
   Serial.printf("%s: sending a heart\n", how);
 }
 
+// A finished tap at (x, y), which started at `downMs`. Two taps on the heart in
+// quick succession send a heart; a single touch never does, so holding or
+// moving the device doesn't send one by accident.
+void handleTap(int x, int y, unsigned long downMs, unsigned long now) {
+  if (brightness == 0 || !cfg.ok || portalActive) {   // a tap on a dark screen only wakes it
+    tapWaiting = false;
+    wake(now);
+    return;
+  }
+  wake(now);
+  if (!onHeart(x, y)) {
+    tapWaiting = false;
+    missedHeartMs = now;
+    return;
+  }
+  if (tapWaiting && downMs - firstTapMs <= DOUBLE_TAP_MS) {
+    tapWaiting = false;
+    char how[40];
+    snprintf(how, sizeof how, "Double-tap at %d,%d", x, y);
+    sendFrom(x, y, now, how);
+  } else {
+    tapWaiting = true;   // the first of two
+    firstTapMs = now;
+  }
+}
+
 void setup() {
   Serial.setRxBufferSize(8192);   // room for the settings the admin panel sends
   Serial.begin(115200);
@@ -2134,19 +2189,27 @@ void loop() {
     playChime();
   }
 
-  // A tap (finger going down) sends a heart
+  // Taps: a short touch that doesn't slide counts when the finger lifts.
+  // A double-tap on the heart sends a heart (see handleTap).
   if (now - lastTouchCheck >= TOUCH_EVERY_MS) {
     lastTouchCheck = now;
     int x, y;
     bool down = readTouch(x, y);
-    if (down && !fingerDown && now - lastTapMs >= MIN_TAP_GAP_MS) {
-      lastTapMs = now;
-      char how[32];
-      snprintf(how, sizeof how, "Tap at %d,%d", x, y);
-      sendFrom(x, y, now, how);
+    if (down && !fingerDown) {
+      touchDownMs = now;
+      touchX = x;
+      touchY = y;
+      touchSlid = false;
+    } else if (down) {
+      if (abs(x - touchX) > TAP_SLIDE_PX || abs(y - touchY) > TAP_SLIDE_PX) touchSlid = true;
+    } else if (fingerDown && !touchSlid && now - touchDownMs <= TAP_MAX_MS) {
+      handleTap(touchX, touchY, touchDownMs, now);
     }
     fingerDown = down;
   }
+  // Too slow for a double-tap (unless the second tap started in time and the finger is still on it)
+  bool secondStarted = fingerDown && touchDownMs - firstTapMs <= DOUBLE_TAP_MS;
+  if (tapWaiting && now - firstTapMs > DOUBLE_TAP_MS && !secondStarted) tapWaiting = false;
 
   // BOOT: a short press sends a heart; holding it for 5 s opens Wi-Fi setup
   bool pressed = digitalRead(BOOT_BTN) == LOW;
@@ -2214,7 +2277,9 @@ void loop() {
   v.fromName = lastFromName;
   unsigned long sinceSend = now - lastSendMs;
   float sentPulse = everSent && sinceSend < TAP_BEAT_MS ? sendBeat(sinceSend) : 0;
-  v.beat = max(v.beating ? heartbeat(now - beatStart) : 0.0f, sentPulse);
+  unsigned long sinceFirstTap = now - firstTapMs;
+  float tapTwitch = tapWaiting && sinceFirstTap < 250 ? 0.35f * bump(sinceFirstTap / 250.0f, 0, 1) : 0;
+  v.beat = max(max(v.beating ? heartbeat(now - beatStart) : 0.0f, sentPulse), tapTwitch);
   v.flash = everSent && sinceSend < FLASH_MS ? 1 - sinceSend / (float)FLASH_MS : 0;
   v.ring = everSent && sinceSend < RING_MS ? sinceSend / (float)RING_MS : -1;
   v.ringX = sendX;
@@ -2228,6 +2293,8 @@ void loop() {
   bool showResult = now - sendStateMs < RESULT_SHOW_MS;
   v.footer = FOOT_HINT;
   if (holding) v.footer = FOOT_HOLD;
+  else if (tapWaiting) v.footer = FOOT_AGAIN;
+  else if (missedHeartMs && now - missedHeartMs < MISSED_HINT_MS) v.footer = FOOT_ON_HEART;
   else if (sendState == SEND_PENDING) v.footer = FOOT_SENDING;
   else if (showResult && sendState == SEND_DELIVERED) v.footer = FOOT_DELIVERED;
   else if (showResult && sendState == SEND_PARTIAL) v.footer = FOOT_PARTIAL;
