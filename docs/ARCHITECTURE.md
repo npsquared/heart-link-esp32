@@ -164,7 +164,7 @@ flowchart TB
     PROV["provisioningPoll()<br/>USB lines from the admin panel"]
     PORT["portalPoll()<br/>DNS + web server, while set-up is open"]
     ENR["enrollPoll()<br/>joining with an invite code"]
-    INPUT["Input<br/>AMOLED: touch every 20 ms<br/>both: BOOT short press / 5 s hold"]
+    INPUT["Input<br/>AMOLED: touch every 20 ms (100 ms with the screen off)<br/>both: BOOT short press / 5 s hold"]
     LU["linkUpdate()<br/>verify, de-duplicate, peers,<br/>retries, HELLO, re-announce"]
     DRAW["Build View, drawView() to PSRAM canvas,<br/>flush() to the screen"]
     PROV --> PORT --> ENR --> LU --> INPUT --> DRAW
@@ -200,6 +200,11 @@ Design choices:
 - **The scene is pure.** `drawView()` takes a `View` struct and draws one frame, with no timing or I/O, so
   `tools/preview` renders screenshots on a PC.
 - **The audio is precomputed** once in `setup()`: computing it during playback caused I2S underruns.
+- **Battery (AMOLED).** The processor runs at 160 MHz (`CPU_MHZ`) and `loop()` pauses each round (1 ms, 20 ms with
+  the screen off), so the processor dozes instead of spinning. Brightness 0 puts the screen chip to sleep. The audio
+  chip and its I2S clock are only on while the chime plays. The touch chip's interrupt pin (GPIO 21) triggers an
+  immediate read, so a quick tap on a dark screen counts even though the chip is only polled every 100 ms then. On
+  battery, the radio may doze too: see 7.2.
 
 ## 6. Setting up a device
 
@@ -335,6 +340,13 @@ ahead of use.
 - **Channel:** on Wi-Fi, the router's channel; off Wi-Fi, `LINK_CHANNEL`. Devices must share a channel to hear each
   other.
 - **HELLO** every second. A device is "nearby" if any radio message from it arrived in the last 7 s.
+- **Power saver (AMOLED, `POWER_SAVER`).** Listening all the time costs around 100 mA, the biggest drain on the
+  battery. When the board is on battery (the AXP2101 reports no USB power), on Wi-Fi and connected to the broker, it
+  switches the radio to Wi-Fi modem sleep (`WIFI_PS_MIN_MODEM`): the radio wakes for the router's beacons, about ten
+  times a second, and to send. It still sends HELLOs, so the others see it as nearby, but it misses most of theirs,
+  so it shows them as online. Hearts still get through: every heart is also sent through the broker, and a copy
+  that arrives that way is confirmed that way. On USB, off Wi-Fi or without the broker, the radio listens all the
+  time, since radio may then be the only route.
 
 ### 7.3 Internet (MQTT)
 
@@ -511,6 +523,7 @@ flowchart LR
 | No stored Wi-Fi in range | Grey; radio still works on `LINK_CHANNEL` | Rescans every 20 s; hold BOOT 5 s to add a network |
 | Home IP address changes | Internet route fails until DuckDNS catches up | The updater refreshes the name every 5 min |
 | A device loses power | Shown offline about 45 s later | The broker publishes its last will |
+| An AMOLED on battery, next to another device | Blue **online** on the AMOLED, instead of green **nearby** | Its power saver lets the radio doze; hearts go through the broker. Plug in USB, or set `POWER_SAVER` to `false` |
 | Some group members unreachable | **2 of 3 got it** | Partial delivery is reported; no offline queue |
 | Nobody confirms within 3 s | **Not delivered** | Tap again |
 | Router can't do NAT loopback | A home device never connects | Add it again with the PC's local address under "Server address" |
