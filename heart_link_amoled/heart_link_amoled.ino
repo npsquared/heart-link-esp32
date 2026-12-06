@@ -50,6 +50,8 @@ const uint8_t BRIGHT = 200;                 // screen brightness, 0-255
 const uint8_t DIM = 40;
 const int BOARD_VERSION = 0;   // 0 = detect automatically, 1 = original board, 2 = V2 board
 const int CHIME_VOLUME = 60;   // speaker volume for the chime when a heart arrives, 0-100 (0 = silent)
+const bool POWER_SAVER = true; // on battery, with the server connected: let the radio doze (see "Power saving")
+const int CPU_MHZ = 160;       // processor speed: 160 is plenty, and uses less power than the 240 maximum
 
 // ---- Pin numbers: how this board is physically wired ----
 #define LCD_SDIO0 4     // the screen uses QSPI: a clock plus 4 data lines
@@ -61,6 +63,7 @@ const int CHIME_VOLUME = 60;   // speaker volume for the chime when a heart arri
 #define I2C_SDA   15    // touch, IO expander, power chip, clock and motion sensor share this bus
 #define I2C_SCL   14
 #define BOOT_BTN  0     // the BOOT button: reads LOW while pressed
+#define TOUCH_INT 21    // the touch chip pulls this low when a finger touches
 
 // Speaker: the ESP32 sends sound over I2S to the ES8311 audio chip, which
 // drives a small amplifier. The amplifier is only switched on during the chime.
@@ -1828,6 +1831,7 @@ bool i2cPresent(uint8_t addr) {
 bool powerChip = false;
 int batteryLevel = -1;     // 0-100, or -1: no battery
 bool batteryCharging = false;
+bool usbPower = true;      // plugged in (assumed, until the power chip says otherwise)
 char wifiName[33];
 int wifiBars = 0;          // 0: not on Wi-Fi
 
@@ -1845,6 +1849,7 @@ void powerRead() {
   if (!powerChip) return;
   uint8_t status1 = i2cRead(POWER_ADDR, 0x00), status2 = i2cRead(POWER_ADDR, 0x01);
   batteryCharging = (status2 >> 5) == 0x01;
+  usbPower = status1 & 0x20;   // "VBUS good": USB power is there
   if (!(status1 & 0x08)) {   // no battery connected
     batteryLevel = -1;
     return;
@@ -1865,6 +1870,26 @@ void wifiRead() {
   snprintf(wifiName, sizeof wifiName, "%s", WiFi.SSID().c_str());
   int rssi = WiFi.RSSI();
   wifiBars = rssi > -55 ? 4 : rssi > -65 ? 3 : rssi > -75 ? 2 : 1;
+}
+
+// ---- Power saving ----
+// Listening for radio messages all the time is the biggest drain on the
+// battery: around 100 mA, more than the screen. On battery, with the server
+// connection up, hearts arrive through the server anyway, so the radio can
+// doze between the router's beacons (Wi-Fi "modem sleep"), waking about ten
+// times a second. The catch: a dozing radio misses most direct radio messages,
+// so other devices nearby show as "online" rather than "nearby". On USB power,
+// away from Wi-Fi or without the server, it listens all the time.
+bool radioDozing = false;
+
+// Call every second or so
+void powerSaverUpdate() {
+  bool onBattery = powerChip && !usbPower && batteryLevel >= 0;
+  bool doze = POWER_SAVER && cfg.ok && onBattery && mqttConnected && WiFi.status() == WL_CONNECTED && !portalActive;
+  if (doze == radioDozing) return;
+  radioDozing = doze;
+  WiFi.setSleep(doze ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
+  Serial.println(doze ? "Power saver: radio dozing (on battery, server connected)" : "Power saver: radio listening all the time");
 }
 
 // The screen and touch chip are held in reset by pins 0-2 of the IO expander.
@@ -1892,6 +1917,15 @@ int detectBoardVersion() {
   return 1;
 }
 
+// While the screen is off, the touch chip is only asked every 100 ms. Its
+// signal pin makes sure a quick tap still counts: a touch sets this, and the
+// next loop() checks the chip straight away.
+volatile bool touchSignal = false;
+
+void IRAM_ATTR onTouchSignal() {
+  touchSignal = true;
+}
+
 // Both touch chips keep the finger count at register 0x02 and the first
 // finger's position in the next 4 bytes. Returns true while a finger is down.
 bool readTouch(int &x, int &y) {
@@ -1910,7 +1944,8 @@ bool readTouch(int &x, int &y) {
 
 // ---- Chime ----
 // A little music-box tune, C-E-G, worked out once at start-up (no sound file
-// needed). It plays in its own task, so the animation keeps running.
+// needed). It plays in its own task, so the animation keeps running. The audio
+// chip and its clock are only on while the chime plays, to save the battery.
 
 const int SAMPLE_RATE = 16000;   // sound samples per second
 
@@ -1930,6 +1965,14 @@ const float TINK_FADE     = 22;       // how fast the tink dies away
 const float CHIME_LEVEL   = 0.528f;   // brings the loudest moment to just under full volume
 
 I2SClass i2s;
+es8311_handle_t codec = nullptr;
+const es8311_clock_config_t CODEC_CLOCK = {
+  .mclk_inverted = false,
+  .sclk_inverted = false,
+  .mclk_from_mclk_pin = true,
+  .mclk_frequency = SAMPLE_RATE * 256,
+  .sample_frequency = SAMPLE_RATE,
+};
 TaskHandle_t chimeTask = nullptr;
 int16_t *chimeSamples = nullptr;   // the whole chime, ready to play
 int chimeLength = 0;               // in samples
@@ -1973,10 +2016,42 @@ void writeSilence(int ms) {
   for (int i = 0; i < SAMPLE_RATE * ms / 1000; i += 64) i2s.write((uint8_t *)frame, sizeof frame);
 }
 
+// Starts the sound clock, then the audio chip (it needs the clock running)
+bool audioOn() {
+  if (!i2s.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO, I2S_STD_SLOT_BOTH)) {
+    return false;
+  }
+  if (es8311_init(codec, &CODEC_CLOCK, ES8311_RESOLUTION_16, ES8311_RESOLUTION_16) != ESP_OK) return false;
+  es8311_voice_volume_set(codec, CHIME_VOLUME, nullptr);
+  return true;
+}
+
+// A register of the audio chip. Straight through the I2C driver, which takes
+// turns with loop()'s use of the bus (Wire), since this runs in the chime task.
+void codecWrite(uint8_t reg, uint8_t value) {
+  const uint8_t data[2] = {reg, value};
+  i2cWrite(0, AUDIO_ADDR, data, sizeof data, 100);
+}
+
+// Puts the audio chip on standby and stops the sound clock. audioOn() sets
+// every register touched here again. (As Espressif's ES8311 suspend does.)
+void audioOff() {
+  codecWrite(0x32, 0x00);   // volume to nothing
+  codecWrite(0x12, 0x02);   // DAC off
+  codecWrite(0x0E, 0xFF);   // microphone amplifier and ADC off
+  codecWrite(0x0D, 0xFA);   // analog circuits off
+  i2s.end();
+}
+
 void chimeLoop(void *) {
   int16_t frame[2 * 128];   // left and right, 128 samples at a time
   for (;;) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);   // sleep until a heart arrives
+    if (!audioOn()) {
+      Serial.println("Speaker didn't start: no chime this time");
+      audioOff();
+      continue;
+    }
     digitalWrite(SPEAKER_AMP, HIGH);
     writeSilence(60);    // let the amplifier wake up
     for (int i = 0; i < chimeLength; i += 128) {
@@ -1986,6 +2061,7 @@ void chimeLoop(void *) {
     }
     writeSilence(100);   // let the last sound play out before switching off
     digitalWrite(SPEAKER_AMP, LOW);
+    audioOff();
   }
 }
 
@@ -1998,20 +2074,11 @@ bool chimeBegin() {
   if (!makeChime()) return false;
   Serial.printf("Chime worked out in %lu ms\n", millis() - started);
   i2s.setPins(I2S_BCLK, I2S_WS, I2S_DOUT, I2S_DIN, I2S_MCLK);
-  if (!i2s.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO, I2S_STD_SLOT_BOTH)) {
-    return false;
-  }
-  es8311_handle_t codec = es8311_create(0, AUDIO_ADDR);   // 0 = the I2C bus Wire uses
+  codec = es8311_create(0, AUDIO_ADDR);   // 0 = the I2C bus Wire uses
   if (!codec) return false;
-  const es8311_clock_config_t clock = {
-    .mclk_inverted = false,
-    .sclk_inverted = false,
-    .mclk_from_mclk_pin = true,
-    .mclk_frequency = SAMPLE_RATE * 256,
-    .sample_frequency = SAMPLE_RATE,
-  };
-  if (es8311_init(codec, &clock, ES8311_RESOLUTION_16, ES8311_RESOLUTION_16) != ESP_OK) return false;
-  es8311_voice_volume_set(codec, CHIME_VOLUME, nullptr);
+  bool ok = audioOn();   // checks the audio chip answers
+  audioOff();            // then off until the first chime
+  if (!ok) return false;
   // Its own task on core 0, so playing never holds up the screen (core 1)
   return xTaskCreatePinnedToCore(chimeLoop, "chime", 4096, nullptr, 2, &chimeTask, 0) == pdPASS;
 }
@@ -2023,6 +2090,9 @@ void playChime() {
 // ---- Timing ----
 const unsigned long FRAME_MS = 33;           // ~30 frames per second
 const unsigned long TOUCH_EVERY_MS = 20;     // check the touch chip 50 times a second
+const unsigned long TOUCH_EVERY_DARK_MS = 100;   // ... and 10 times a second while the screen is off
+const unsigned long REST_MS = 1;             // the pause between rounds of loop(), so the processor can doze
+const unsigned long REST_DARK_MS = 20;       // ... and while the screen is off
 const unsigned long BEAT_MS = 1000;          // 60 beats per minute
 const unsigned long BLINK_MS = 500;
 const unsigned long RESULT_SHOW_MS = 2500;   // how long "Delivered" etc. stay up
@@ -2055,6 +2125,7 @@ const unsigned long HOLD_FOR_SETUP_MS = 5000;   // hold this long: Wi-Fi setup
 unsigned long lastActivity = 0;
 int sent = 0, received = 0;
 uint8_t brightness = 0;
+bool screenAsleep = false;   // the screen chip is asleep (it is while the screen is off)
 
 // A smooth 0 -> 1 -> 0 bump, lasting `length` of the cycle from `start`
 float bump(float t, float start, float length) {
@@ -2068,8 +2139,21 @@ float heartbeat(unsigned long ms) {
   return max(bump(t, 0.00, 0.14), bump(t, 0.20, 0.14) * 0.6f);
 }
 
+// Brightness 0 also puts the screen chip to sleep, where it uses next to
+// nothing; any other level wakes it (which takes about a quarter of a second).
 void setBrightness(uint8_t level) {
-  if (level != brightness) panel->setBrightness(level);
+  if (level == brightness) return;
+  if (level == 0) {
+    panel->setBrightness(0);
+    gfx->fillScreen(RGB565(0, 0, 0));   // so it wakes up black, not showing an old frame
+    gfx->flush();
+    panel->displayOff();
+    screenAsleep = true;
+  } else {
+    if (screenAsleep) panel->displayOn();
+    screenAsleep = false;
+    panel->setBrightness(level);
+  }
   brightness = level;
 }
 
@@ -2140,6 +2224,7 @@ void handleTap(int x, int y, unsigned long downMs, unsigned long now) {
 }
 
 void setup() {
+  setCpuFrequencyMhz(CPU_MHZ);
   Serial.setRxBufferSize(8192);   // room for the settings the admin panel sends
   Serial.begin(115200);
   pinMode(BOOT_BTN, INPUT_PULLUP);
@@ -2148,6 +2233,8 @@ void setup() {
   releaseResets();
   int version = detectBoardVersion();
   touchAddr = version == 2 ? TOUCH_ADDR_V2 : TOUCH_ADDR_V1;
+  pinMode(TOUCH_INT, INPUT_PULLUP);
+  attachInterrupt(TOUCH_INT, onTouchSignal, FALLING);
   if (version == 2) {
     i2cWrite(touchAddr, 0xFE, 0x01);   // CST820: don't doze off, so it always answers
     panel = new Arduino_CO5300(bus, GFX_NOT_DEFINED, 0, SCREEN_W, SCREEN_H, 16, 0, 0, 0);
@@ -2176,6 +2263,9 @@ void setup() {
 }
 
 void loop() {
+  // Rest between rounds, so the processor dozes instead of running flat out.
+  // Hearts and taps aren't missed: they wait in a queue, or in the chips.
+  delay(brightness == 0 ? REST_DARK_MS : REST_MS);
   unsigned long now = millis();
   provisioningPoll(now);   // the admin panel, over USB
   portalPoll(now);         // the Wi-Fi setup page, when it's open
@@ -2191,7 +2281,9 @@ void loop() {
 
   // Taps: a short touch that doesn't slide counts when the finger lifts.
   // A double-tap on the heart sends a heart (see handleTap).
-  if (now - lastTouchCheck >= TOUCH_EVERY_MS) {
+  unsigned long touchEvery = brightness == 0 ? TOUCH_EVERY_DARK_MS : TOUCH_EVERY_MS;
+  if (touchSignal || now - lastTouchCheck >= touchEvery) {
+    touchSignal = false;
     lastTouchCheck = now;
     int x, y;
     bool down = readTouch(x, y);
@@ -2237,16 +2329,23 @@ void loop() {
   if (now - lastActivity > OFF_AFTER_MS) setBrightness(0);
   else if (now - lastActivity > DIM_AFTER_MS) setBrightness(DIM);
 
-  if (now - lastFrame < FRAME_MS) return;
-  lastFrame = now;
-  if (brightness == 0) return;   // screen off: nothing to draw
-
-  // Battery every 5 s, Wi-Fi every second
-  static unsigned long lastPowerMs = 0, lastWifiMs = 0;
+  // Battery every 5 s, even with the screen off: the power saver needs to
+  // know when USB is plugged in. Whether the radio may doze, every second.
+  static unsigned long lastPowerMs = 0, lastSaverMs = 0, lastWifiMs = 0;
   if (lastPowerMs == 0 || now - lastPowerMs >= 5000) {
     lastPowerMs = now;
     powerRead();
   }
+  if (now - lastSaverMs >= 1000) {
+    lastSaverMs = now;
+    powerSaverUpdate();
+  }
+
+  if (now - lastFrame < FRAME_MS) return;
+  lastFrame = now;
+  if (brightness == 0) return;   // screen off: nothing to draw
+
+  // Wi-Fi every second
   if (lastWifiMs == 0 || now - lastWifiMs >= 1000) {
     lastWifiMs = now;
     wifiRead();
