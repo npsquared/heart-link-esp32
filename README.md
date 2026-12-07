@@ -16,6 +16,7 @@ ESP32-S3 with a 1.8" 368×448 AMOLED touchscreen, speaker and battery charger.
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | The system design: devices, radio, server, protocol, security, and how it behaves when parts fail. |
 | [`docs/WITHOUT-YOUR-OWN-SERVER.md`](docs/WITHOUT-YOUR-OWN-SERVER.md) | Using a hosted MQTT broker instead of running Mosquitto yourself. |
 | [`tools/preview/`](tools/preview/preview.sh) | Renders the sketch's screens to a PNG on your computer, without the board. |
+| [`tools/fonts/`](tools/fonts/make_fonts.py) | Makes the smooth screen font (`heart_link_amoled/smooth_fonts.h`) from the Inter typeface. |
 
 An older Heart Link sketch for the ESP32-S3-LCD-1.47 ("stick") speaks the same protocol and works with this
 server. It lives in [Esp32Display](https://github.com/npsquared/Esp32Display).
@@ -196,6 +197,14 @@ Pillow (`pip install pillow`).
 `tools/preview/turn.sh heart_link_amoled/heart_link_amoled.ino` renders `turn.gif`: a short film of someone
 turning the device while the heart swings round to stay upright. Use it to try out the `SPIN_` and `JELLY_`
 settings at the top of the sketch.
+
+### The screen's font
+
+The AMOLED sketch writes with smooth, anti-aliased letters from the [Inter](https://github.com/rsms/inter)
+typeface (SIL Open Font License, [`tools/fonts/OFL.txt`](tools/fonts/OFL.txt)), stored in
+`heart_link_amoled/smooth_fonts.h` (about 55 KB of flash, 16 shades a pixel). Text size 2 in the sketch is the
+19-pixel font, 3 the 29-pixel one and 4 the 39-pixel one. To change the weights or sizes, edit the `FONTS` list in
+`tools/fonts/make_fonts.py` and run `python3 tools/fonts/make_fonts.py` (needs Pillow and Inter's `.otf` files).
 
 ### Keeping the heart upright
 
