@@ -136,8 +136,8 @@ the original board (SH8601 screen); 0x15 means V2 (CO5300 screen, column offset 
 
 ## 5. Firmware architecture
 
-The sketch has three sections that don't depend on the board, so another board's sketch can reuse them as they
-are (the stick sketch in Esp32Display does): **LINK TYPES** (near the top, because the Arduino IDE declares every
+The sketch has three sections that don't depend on the board, so another board's sketch can reuse them (the stick
+sketch in Esp32Display started from them): **LINK TYPES** (near the top, because the Arduino IDE declares every
 function before the first function definition, and those declarations need the types), **LINK** (settings, USB
 set-up, invite codes, signing, peers, radio, MQTT, Wi-Fi) and **PORTAL** (the Wi-Fi setup page and its QR code).
 Everything else is the board's UI. The folder also carries Project Nayuki's `qrcodegen` (MIT), and, made by
