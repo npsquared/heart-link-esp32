@@ -26,7 +26,6 @@
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
-#include <WiFiMulti.h>
 #include "mqtt_client.h"   // the MQTT client built into the ESP32 boards package
 #include <Preferences.h>   // settings kept in flash
 #include <WebServer.h>     // the Wi-Fi setup page
@@ -108,6 +107,7 @@ const int MAX_PEERS = 16;   // other devices in the group
 struct WifiNetwork {
   char ssid[33];
   char pass[65];
+  bool backup;   // a phone hotspot: only used when none of the other networks is around
 };
 
 // Everything the admin panel stores on the device (in its flash memory),
@@ -677,7 +677,6 @@ esp_mqtt_client_handle_t mqtt = nullptr;
 char myMsgTopic[64], myStatusTopic[64], groupMsgTopic[64], groupStatusTopic[64];
 char statusOnline[200], statusOffline[200];
 volatile bool portalActive = false;   // Wi-Fi setup page open (see PORTAL)
-WiFiMulti wifiMulti;
 
 const uint8_t BROADCAST_ADDR[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 const uint8_t ADMIN_MAC[6] = {0x02, 0, 0, 0, 0, 0};   // the admin panel's test hearts
@@ -728,6 +727,7 @@ void loadConfig() {
       if (cfg.wifiCount >= MAX_WIFI) break;
       copyText(cfg.wifi[cfg.wifiCount].ssid, sizeof cfg.wifi[0].ssid, n["s"] | "");
       copyText(cfg.wifi[cfg.wifiCount].pass, sizeof cfg.wifi[0].pass, n["p"] | "");
+      cfg.wifi[cfg.wifiCount].backup = n["b"] | false;
       if (cfg.wifi[cfg.wifiCount].ssid[0]) cfg.wifiCount++;
     }
   }
@@ -742,6 +742,7 @@ void saveWifiList() {
     JsonObject n = list.add<JsonObject>();
     n["s"] = cfg.wifi[i].ssid;
     n["p"] = cfg.wifi[i].pass;
+    if (cfg.wifi[i].backup) n["b"] = true;
   }
   String text;
   serializeJson(doc, text);
@@ -750,17 +751,28 @@ void saveWifiList() {
   prefs.end();
 }
 
-// Puts a network first in the list (the newest is tried first if several are in range)
-void rememberWifi(const char *ssid, const char *pass) {
+// Puts a network first in the list (or updates it, if it's already there). The
+// list is full at MAX_WIFI: then the oldest network is forgotten.
+void rememberWifi(const char *ssid, const char *pass, bool backup) {
   WifiNetwork keep[MAX_WIFI];
   int n = 0;
   copyText(keep[n].ssid, sizeof keep[n].ssid, ssid);
   copyText(keep[n].pass, sizeof keep[n].pass, pass);
+  keep[n].backup = backup;
   n++;
   for (int i = 0; i < cfg.wifiCount && n < MAX_WIFI; i++) {
     if (strcmp(cfg.wifi[i].ssid, ssid) != 0) keep[n++] = cfg.wifi[i];
   }
   memcpy(cfg.wifi, keep, sizeof keep);
+  cfg.wifiCount = n;
+  saveWifiList();
+}
+
+void forgetWifi(const char *ssid) {
+  int n = 0;
+  for (int i = 0; i < cfg.wifiCount; i++) {
+    if (strcmp(cfg.wifi[i].ssid, ssid) != 0) cfg.wifi[n++] = cfg.wifi[i];
+  }
   cfg.wifiCount = n;
   saveWifiList();
 }
@@ -832,6 +844,7 @@ const char *applyConfigJson(const char *json, bool fromInvite) {
       if (!s[0] || cfg.wifiCount >= MAX_WIFI) continue;
       copyText(cfg.wifi[cfg.wifiCount].ssid, sizeof cfg.wifi[0].ssid, s);
       copyText(cfg.wifi[cfg.wifiCount].pass, sizeof cfg.wifi[0].pass, n["p"] | "");
+      cfg.wifi[cfg.wifiCount].backup = n["b"] | false;
       cfg.wifiCount++;
     }
     saveWifiList();
@@ -1232,37 +1245,139 @@ bool handleEvent(const Event &e, unsigned long now) {
 
 // ---- Wi-Fi and the server ------------------------------------------------------
 
-// Keeps the device on Wi-Fi, joining the strongest network it knows, and
-// moving to another one when its network goes away (say, from home Wi-Fi to
-// a phone hotspot). Own task, because looking for networks takes seconds.
+// Keeps the device on Wi-Fi, moving between the networks it knows as they come
+// and go (say, home Wi-Fi, then a phone hotspot in the car, then the office
+// Wi-Fi), with no restart. Everyday networks come first: of those in range, it
+// joins the strongest. A backup network (a phone hotspot) is only joined when
+// no everyday network is around, and while on one, the device looks for an
+// everyday network every couple of minutes and moves over when it finds one.
+// Own task, because looking for networks takes seconds.
+
+const unsigned long WIFI_JOIN_MS = 10000;             // give up joining a network after this long
+const unsigned long WIFI_RETRY_MS = 20000;            // none of ours in range: look again after this long
+const unsigned long BACKUP_CHECK_MS = 2UL * 60 * 1000;    // on a hotspot: look for an everyday network this often
+const unsigned long BACKUP_CHECK_SLOW_MS = 10UL * 60 * 1000;   // ...or this often, after one wouldn't let us in
+const int MOVE_MIN_RSSI = -80;   // an everyday network weaker than this (dBm) isn't worth leaving a hotspot for
+
+struct WifiSighting {
+  int index;          // in the device's list of networks
+  int32_t rssi;       // signal strength, dBm
+  int32_t channel;
+  uint8_t bssid[6];   // which access point (a big network has several)
+};
+
+// Everyday networks before backup ones; then the stronger signal first
+bool betterSighting(const WifiSighting &a, const WifiSighting &b, const WifiNetwork *nets) {
+  if (nets[a.index].backup != nets[b.index].backup) return !nets[a.index].backup;
+  return a.rssi > b.rssi;
+}
+
+// Looks for networks (a few seconds), and lists those of ours that are in
+// range, best first (see betterSighting). Returns how many.
+int findNetworks(const WifiNetwork *nets, int count, WifiSighting *out) {
+  int found = WiFi.scanNetworks();
+  int n = 0;
+  for (int i = 0; i < found; i++) {
+    String ssid = WiFi.SSID(i);
+    int k = 0;
+    while (k < count && ssid != nets[k].ssid) k++;
+    if (k == count) continue;   // not one of ours
+    int j = 0;
+    while (j < n && out[j].index != k) j++;
+    if (j < n && out[j].rssi >= WiFi.RSSI(i)) continue;   // already seen, with a better signal
+    if (j == n) n++;
+    out[j].index = k;
+    out[j].rssi = WiFi.RSSI(i);
+    out[j].channel = WiFi.channel(i);
+    memcpy(out[j].bssid, WiFi.BSSID(i), 6);
+  }
+  WiFi.scanDelete();
+  for (int a = 1; a < n; a++) {   // sort, best first
+    for (int b = a; b > 0 && betterSighting(out[b], out[b - 1], nets); b--) {
+      WifiSighting t = out[b];
+      out[b] = out[b - 1];
+      out[b - 1] = t;
+    }
+  }
+  return n;
+}
+
+bool joinNetwork(const WifiNetwork &net, const WifiSighting &seen) {
+  WiFi.begin(net.ssid, net.pass, seen.channel, seen.bssid);
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < WIFI_JOIN_MS && !portalActive) {
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("Wi-Fi: joined %s%s (channel %d)\n", net.ssid, net.backup ? ", a backup network" : "", WiFi.channel());
+    return true;
+  }
+  Serial.printf("Wi-Fi: couldn't join %s (wrong password?)\n", net.ssid);
+  WiFi.disconnect();   // stop the attempt, so the next one (or a scan) can run
+  vTaskDelay(pdMS_TO_TICKS(100));
+  return false;
+}
+
 void wifiTask(void *) {
   // We do all the reconnecting here. Arduino's own automatic reconnect keeps
   // retrying the network that just went away, and while it does, the device
   // can't look for the others.
   WiFi.setAutoReconnect(false);
-  for (int i = 0; i < cfg.wifiCount; i++) wifiMulti.addAP(cfg.wifi[i].ssid, cfg.wifi[i].pass);
-  bool wasConnected = false;
+  // Our own copy of the list: the setup page changes cfg.wifi (while this task
+  // waits), and the device restarts when the page closes
+  static WifiNetwork nets[MAX_WIFI];
+  static WifiSighting seen[MAX_WIFI];
+  int count = cfg.wifiCount;
+  memcpy(nets, cfg.wifi, sizeof nets);
+  int current = -1;                 // the network we're on (in nets), or -1
+  unsigned long lastCheckMs = 0, checkEvery = BACKUP_CHECK_MS;
   for (;;) {
-    if (portalActive || WiFi.status() == WL_CONNECTED) {
-      if (WiFi.status() == WL_CONNECTED) wasConnected = true;
+    if (portalActive) {
       vTaskDelay(pdMS_TO_TICKS(3000));
       continue;
     }
-    if (wasConnected) {
-      Serial.println("Wi-Fi: lost the network, looking for another");
-      wasConnected = false;
+    if (WiFi.status() == WL_CONNECTED) {
+      // On a backup network? Now and then, see if an everyday one is in range
+      if (current >= 0 && nets[current].backup && millis() - lastCheckMs >= checkEvery) {
+        lastCheckMs = millis();
+        int n = findNetworks(nets, count, seen);
+        if (n > 0 && !nets[seen[0].index].backup && seen[0].rssi >= MOVE_MIN_RSSI && !portalActive) {
+          Serial.printf("Wi-Fi: %s is in range, leaving %s\n", nets[seen[0].index].ssid, nets[current].ssid);
+          WiFi.disconnect();
+          vTaskDelay(pdMS_TO_TICKS(100));
+          if (joinNetwork(nets[seen[0].index], seen[0])) {
+            current = seen[0].index;
+            checkEvery = BACKUP_CHECK_MS;
+          } else {
+            current = -1;   // look for a network below, the hotspot included
+            checkEvery = BACKUP_CHECK_SLOW_MS;
+          }
+          continue;
+        }
+      }
+      vTaskDelay(pdMS_TO_TICKS(3000));
+      continue;
+    }
+    if (current >= 0) {
+      Serial.printf("Wi-Fi: lost %s, looking for another network\n", nets[current].ssid);
+      current = -1;
     }
     WiFi.disconnect();   // stop any half-finished attempt, so the scan can run
     vTaskDelay(pdMS_TO_TICKS(100));
-    if (wifiMulti.run(10000) == WL_CONNECTED) {
-      Serial.printf("Wi-Fi: joined %s (channel %d)\n", WiFi.SSID().c_str(), WiFi.channel());
-      wasConnected = true;
-    } else {
-      // None of our networks is here. Go back to LINK_CHANNEL, where a device
-      // that isn't on Wi-Fi listens, and look again in 20 seconds.
+    int n = findNetworks(nets, count, seen);
+    for (int i = 0; i < n && current < 0 && !portalActive; i++) {
+      if (joinNetwork(nets[seen[i].index], seen[i])) current = seen[i].index;
+    }
+    if (current >= 0) {
+      lastCheckMs = millis();
+      if (!nets[current].backup) checkEvery = BACKUP_CHECK_MS;
+    } else if (!portalActive) {
+      // None of our networks will have us. Go back to LINK_CHANNEL, where a
+      // device that isn't on Wi-Fi listens, and look again in 20 seconds.
       esp_wifi_set_channel(LINK_CHANNEL, WIFI_SECOND_CHAN_NONE);
-      Serial.println("Wi-Fi: none of my networks found; looking again in 20 s");
-      vTaskDelay(pdMS_TO_TICKS(20000));
+      Serial.println(n ? "Wi-Fi: couldn't join any of my networks; looking again in 20 s"
+                       : "Wi-Fi: none of my networks found; looking again in 20 s");
+      vTaskDelay(pdMS_TO_TICKS(WIFI_RETRY_MS));
     }
   }
 }
@@ -1624,9 +1739,14 @@ void enrollText(unsigned long now, const char *&heading, const char *&detail) {
 // shown on its screen, along with a QR code that phones' cameras understand.
 // Joining it on a phone opens a page to choose the home Wi-Fi network and
 // enter its password; a device that isn't set up yet also asks for its invite
-// code (from the admin panel).
+// code (from the admin panel). A device that is set up lists the networks it
+// knows (up to MAX_WIFI): its owner can add several (home, a phone hotspot,
+// work) and remove old ones, then taps Done, and the device restarts and joins
+// whichever is in range. A network can be marked as a phone hotspot, to be
+// used only when none of the others is around (see wifiTask).
 // It opens by itself when a device knows no Wi-Fi network yet (or isn't set
-// up), and when BOOT is held for 5 seconds. It closes after 10 minutes.
+// up), and when BOOT is held for 5 seconds. It closes 10 minutes after it was
+// last used, and the device restarts.
 
 WebServer *web = nullptr;
 DNSServer *dns = nullptr;
@@ -1634,6 +1754,7 @@ char apName[20] = "";
 char apPass[9] = "";
 unsigned long portalUntil = 0;
 const unsigned long PORTAL_OPEN_MS = 10UL * 60 * 1000;
+String portalNote;            // shown once at the top of the next page (say, "Saved")
 uint8_t qrModules[45 * 45];   // the Wi-Fi QR code, one byte per module (1 = dark), row by row
 int qrSize = 0;               // modules per side (0: none)
 
@@ -1672,17 +1793,37 @@ const char PORTAL_STYLE[] =
   "input{width:100%;box-sizing:border-box;padding:.6em;font-size:1em;border:1px solid #bbb;border-radius:8px}"
   "button{margin-top:1em;padding:.7em 1.2em;font-size:1em;border:0;border-radius:8px;background:#d3264a;color:#fff}"
   ".net{display:block;width:100%;text-align:left;background:#f2f0f5;color:#222;margin:.3em 0}"
-  ".muted{color:#666;font-size:.9em}</style>";
+  ".muted{color:#666;font-size:.9em}.note{background:#e8f6ec;padding:.6em .8em;border-radius:8px}"
+  ".saved{display:flex;align-items:center;justify-content:space-between;gap:.5em;padding:.4em 0;border-bottom:1px solid #eee}"
+  ".saved form{margin:0}.saved button{margin:0;padding:.4em .8em;background:#666}"
+  ".tag{font-size:.8em;color:#666;background:#f2f0f5;border-radius:6px;padding:.1em .4em;margin-left:.4em}"
+  ".check{font-weight:400}.check input{width:auto;margin-right:.5em}.done{background:#1f7a3d}</style>";
 
 void portalSendPage(const String &body) {
+  portalUntil = millis() + PORTAL_OPEN_MS;   // someone's using it: keep it open
   web->send(200, "text/html; charset=utf-8",
             String("<!doctype html><title>Heart Link Wi-Fi</title>") + PORTAL_STYLE + body);
 }
 
 void portalHandleRoot() {
   String body = "<h1>&#9829; Heart Link Wi-Fi setup</h1>";
+  if (portalNote.length()) body += "<p class=note>" + portalNote + "</p>";
+  portalNote = "";
   if (cfg.ok) {
-    body += "<p>Choose your home Wi-Fi network for <b>" + htmlEscape(cfg.name) + "</b>. 2.4 GHz networks only.</p>";
+    body += "<p><b>" + htmlEscape(cfg.name) + "</b> joins whichever of these networks is in range, and moves "
+            "between them by itself.</p>";
+    if (cfg.wifiCount) {
+      for (int i = 0; i < cfg.wifiCount; i++) {
+        String safe = htmlEscape(cfg.wifi[i].ssid);
+        body += "<div class=saved><span>" + safe + (cfg.wifi[i].backup ? "<span class=tag>hotspot</span>" : "") +
+                "</span><form method=post action=/forget><input type=hidden name=s value=\"" + safe +
+                "\"><button>Remove</button></form></div>";
+      }
+    } else {
+      body += "<p class=muted>No networks yet.</p>";
+    }
+    body += "<h2>Add a network</h2><p class=muted>2.4 GHz networks only. A phone hotspot works too (on an iPhone, "
+            "turn on Maximize Compatibility).</p>";
   } else {
     body += "<p>Choose your home Wi-Fi network (2.4 GHz networks only), and type the invite code that came with "
             "this Heart Link.</p>";
@@ -1704,20 +1845,34 @@ void portalHandleRoot() {
   }
   body += "<form method=post action=/save><label for=s>Network name</label><input id=s name=s maxlength=32 required>"
           "<label for=p>Password</label><input id=p name=p type=password maxlength=63>";
-  if (!cfg.ok) {
-    body += "<label for=c>Invite code</label><input id=c name=c required maxlength=20 autocapitalize=characters "
-            "autocomplete=off placeholder='XXXX-XXXX-XXXX'>";
-  }
-  body += "<button>Save and connect</button></form>";
-  if (cfg.wifiCount) {
-    body += "<p class=muted>Already saved: ";
-    for (int i = 0; i < cfg.wifiCount; i++) {
-      if (i) body += ", ";
-      body += htmlEscape(cfg.wifi[i].ssid);
+  if (cfg.ok) {
+    body += "<label class=check><input type=checkbox name=b value=1>This is a phone hotspot: use it only when none "
+            "of the other networks is around</label>";
+    if (cfg.wifiCount >= MAX_WIFI) {
+      body += "<p class=muted>The list is full: adding a network forgets " + htmlEscape(cfg.wifi[MAX_WIFI - 1].ssid) +
+              ".</p>";
     }
-    body += "</p><form method=post action=/forget><button style='background:#666'>Forget saved networks</button></form>";
+    body += "<button>Add</button></form>";
+    if (cfg.wifiCount) {
+      body += "<form method=post action=/done><button class=done>Done: connect now</button></form>";
+    }
+  } else {
+    body += "<label for=c>Invite code</label><input id=c name=c required maxlength=20 autocapitalize=characters "
+            "autocomplete=off placeholder='XXXX-XXXX-XXXX'><button>Save and connect</button></form>";
   }
   portalSendPage(body);
+}
+
+void portalBackToList(const String &note) {
+  portalUntil = millis() + PORTAL_OPEN_MS;
+  portalNote = note;
+  web->sendHeader("Location", "/", true);
+  web->send(303, "text/plain", "");
+}
+
+void portalRestart(const String &body) {
+  portalSendPage(body);
+  restartAtMs = millis() + 2000;
 }
 
 void portalHandleSave() {
@@ -1725,6 +1880,10 @@ void portalHandleSave() {
   ssid.trim();
   if (!ssid.length() || ssid.length() > 32 || pass.length() > 63) {
     portalSendPage("<h1>Hmm</h1><p>That network name doesn't look right. <a href=/>Try again</a>.</p>");
+    return;
+  }
+  if (pass.length() > 0 && pass.length() < 8) {
+    portalSendPage("<h1>Hmm</h1><p>Wi-Fi passwords have at least 8 characters. <a href=/>Try again</a>.</p>");
     return;
   }
   if (!cfg.ok) {
@@ -1737,18 +1896,25 @@ void portalHandleSave() {
     prefs.begin("heartlink", false);
     prefs.putString("invite", code);
     prefs.end();
+    rememberWifi(ssid.c_str(), pass.c_str(), false);
+    portalRestart("<h1>Saved &#9829;</h1><p>Your Heart Link is restarting and will join <b>" +
+                  htmlEscape(ssid.c_str()) + "</b>. You can close this page.</p>");
+    return;
   }
-  rememberWifi(ssid.c_str(), pass.c_str());
-  portalSendPage("<h1>Saved &#9829;</h1><p>Your Heart Link is restarting and will join <b>" +
-                 htmlEscape(ssid.c_str()) + "</b>. You can close this page.</p>");
-  restartAtMs = millis() + 2000;
+  // Set up already: back to the list, to add more networks, until Done
+  rememberWifi(ssid.c_str(), pass.c_str(), web->hasArg("b"));
+  portalBackToList("Saved <b>" + htmlEscape(ssid.c_str()) + "</b>. Add another network, or tap Done.");
 }
 
 void portalHandleForget() {
-  cfg.wifiCount = 0;
-  saveWifiList();
-  web->sendHeader("Location", "/", true);
-  web->send(303, "text/plain", "");
+  String ssid = web->arg("s");
+  forgetWifi(ssid.c_str());
+  portalBackToList("Removed <b>" + htmlEscape(ssid.c_str()) + "</b>.");
+}
+
+void portalHandleDone() {
+  portalRestart("<h1>All set &#9829;</h1><p>Your Heart Link is restarting and will join whichever of its networks "
+                "is in range. You can close this page.</p>");
 }
 
 void portalRedirect() {
@@ -1776,6 +1942,7 @@ void portalStart(unsigned long now) {
   web->on("/", HTTP_GET, portalHandleRoot);
   web->on("/save", HTTP_POST, portalHandleSave);
   web->on("/forget", HTTP_POST, portalHandleForget);
+  web->on("/done", HTTP_POST, portalHandleDone);
   web->onNotFound(portalRedirect);
   web->begin();
   Serial.printf("Wi-Fi setup: join %s (password %s), then open http://192.168.4.1\n", apName, apPass);
