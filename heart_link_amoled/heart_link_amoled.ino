@@ -6,6 +6,8 @@
 // group: the heart here beats once and lights up, and a ring and little hearts
 // appear where you tapped. When someone sends one, the speaker plays a little
 // music-box chime, the heart beats and the message blinks with their name.
+// Hearts you haven't answered yet are counted at the bottom ("3 new from
+// Sam"), so you can see what came while muted or away; sending one clears it.
 // Holding BOOT for 5 seconds opens the Wi-Fi setup page.
 // A short press of PWR (the other side button) mutes or unmutes the chime;
 // the setting is kept when the device restarts. (Holding PWR for 6 seconds
@@ -268,6 +270,13 @@ enum LinkStatus : uint8_t { LINK_NONE, LINK_ONLINE, LINK_NEARBY };
 // What the bottom line says about the last heart we sent
 enum Footer : uint8_t { FOOT_HINT, FOOT_SENDING, FOOT_DELIVERED, FOOT_PARTIAL, FOOT_FAILED, FOOT_HOLD, FOOT_MUTED, FOOT_UNMUTED };
 
+// Hearts that arrived since you last sent one, from one sender
+const int MAX_UNREAD_FROM = 8;   // senders remembered by name (the total counts everyone)
+struct UnreadFrom {
+  char name[16];
+  uint16_t count;
+};
+
 // What the whole screen shows
 enum Mode : uint8_t { MODE_RUN, MODE_UNSET, MODE_SETUP, MODE_ENROLL };
 
@@ -283,7 +292,9 @@ struct View {
   float beat;        // 0 = resting, 1 = fully expanded
   float breath;      // 0-1, slow "breathing" while waiting
   bool  showText;    // blink state of the message
-  int   sent, received;
+  int   unread;        // hearts that arrived since you last sent one
+  int   unreadSenders; // ... from this many devices
+  const UnreadFrom *unreadFrom;   // ... by name (unreadSenders of them, at most MAX_UNREAD_FROM)
   Footer footer;
   int   ox, oy;      // shifts everything a few pixels now and then (see loop())
   float tilt;        // the heart is turned this far to stay upright (radians, anticlockwise)
@@ -674,6 +685,32 @@ void drawTopBar(const View &v) {
   drawText(shown, sx + 16, y + 1, 2, statusColor);
 }
 
+// The hearts you haven't answered yet: "\x03 3 new from Sam", or with more
+// senders "\x03 2 from Sam, 1 from Alex", or if that doesn't fit, "\x03 5 new
+// from 3 people". Nothing once you've sent a heart back.
+void drawUnread(const View &v, int cx, int y) {
+  if (v.unread <= 0) return;
+  const int maxWidth = SCREEN_W - 2 * 40;   // the bottom corners are rounded
+  char line[96];
+  if (v.unreadSenders == 1 && v.unreadFrom && v.unreadFrom[0].name[0]) {
+    snprintf(line, sizeof line, "\x03 %d new from %s", v.unread, v.unreadFrom[0].name);
+  } else {
+    line[0] = 0;
+    bool listed = v.unreadFrom && v.unreadSenders <= MAX_UNREAD_FROM;
+    for (int i = 0; listed && i < v.unreadSenders; i++) {
+      size_t len = strlen(line);
+      snprintf(line + len, sizeof line - len, "%s%d from %s", i ? ", " : "\x03 ", v.unreadFrom[i].count, v.unreadFrom[i].name);
+    }
+    if (!listed || textWidth(line, 2) > maxWidth) {
+      if (v.unreadSenders > 1) snprintf(line, sizeof line, "\x03 %d new from %d people", v.unread, v.unreadSenders);
+      else snprintf(line, sizeof line, "\x03 %d new", v.unread);
+    }
+  }
+  char shown[96];
+  fitText(line, shown, sizeof shown, maxWidth, 2);
+  drawCentered(shown, cx, y, 2, COL_SHINE);
+}
+
 void drawView(const View &v) {
   if (v.mode != MODE_RUN) {
     drawInfo(v);
@@ -728,11 +765,7 @@ void drawView(const View &v) {
     case FOOT_UNMUTED:   drawCentered("Sound on", cx, 384 + v.oy, 2, COL_GOOD); break;
   }
 
-  if (v.sent > 0 || v.received > 0) {
-    char counts[40];
-    snprintf(counts, sizeof counts, "sent %d      got %d", v.sent, v.received);
-    drawCentered(counts, cx, 414 + v.oy, 2, COL_DIMTEXT);
-  }
+  drawUnread(v, cx, 414 + v.oy);
 }
 
 #ifdef PREVIEW
@@ -752,7 +785,8 @@ int previewQr(const char *text, uint8_t *modules) {
 // reach, 4 = not set up yet, 5 = setup with a QR code (a gift, so it asks for
 // an invite code), 6 = joining with an invite code, but the code wasn't found,
 // 7 = can't reach the server, 8 = the chime was just muted with PWR,
-// 9 = device held sideways, heart still swinging round (squashed).
+// 9 = device held sideways, heart still swinging round (squashed),
+// 10 = 3 unread hearts from two people in a group, 11 = 7 from four people.
 // 100 and up: frames of a short film (50 per second) of someone turning the
 // device, for tools/preview/turn.sh.
 
@@ -795,6 +829,8 @@ void drawScene(float value, bool) {
     v.squash = 0.09f;
     demo = 1;   // otherwise just like 1
   }
+  int group = demo == 10 || demo == 11 ? demo : 0;
+  if (group) demo = 0;   // otherwise just like 0
   v.now = 10000;
   v.mode = demo == 4 ? MODE_UNSET : demo == 5 ? MODE_SETUP : demo == 6 || demo == 7 ? MODE_ENROLL : MODE_RUN;
   static uint8_t qr[45 * 45];
@@ -815,12 +851,23 @@ void drawScene(float value, bool) {
   v.acked = demo == 1 ? 2 : 1;
   v.expected = v.acked;
   v.link = demo == 3 ? LINK_NONE : demo == 1 ? LINK_ONLINE : LINK_NEARBY;
+  if (group) {   // a group of 5
+    v.others = 4;
+    v.onlyName = nullptr;
+    v.nearby = 1;
+    v.reachable = 4;
+  }
   v.beating = demo == 2;
   v.beat = demo == 2 ? 0.9f : (demo == 1 ? 0.6f : 0);
   v.breath = 0.5f;
   v.showText = true;
-  v.sent = demo == 0 ? 0 : 5;
-  v.received = demo == 0 ? 0 : 2;
+  // Unread hearts: none at first (0) or just after sending (1), otherwise 3
+  // from Sam; in a group, from two people (10) or too many to list (11)
+  static const UnreadFrom fromSam[] = {{"Sam", 3}};
+  static const UnreadFrom fromGroup[] = {{"Sam", 2}, {"Alex", 1}, {"Grandma", 3}, {"Priya", 1}};
+  v.unreadFrom = group ? fromGroup : fromSam;
+  v.unreadSenders = group == 10 ? 2 : group == 11 ? 4 : 1;
+  v.unread = group == 10 ? 3 : group == 11 ? 7 : demo <= 1 ? 0 : 3;
   v.footer = demo == 0 ? FOOT_HINT : demo == 1 ? FOOT_DELIVERED : demo == 2 ? FOOT_HINT : demo == 8 ? FOOT_MUTED : FOOT_FAILED;
   v.muted = demo == 3 || demo == 8;
   v.flash = demo == 1 ? 0.6f : 0;
@@ -924,6 +971,53 @@ bool parseHex(const char *hex, uint8_t *out, size_t n) {
 void copyText(char *dst, size_t size, const char *src) {
   strncpy(dst, src ? src : "", size - 1);
   dst[size - 1] = 0;
+}
+
+// ---- Unread hearts ----
+// Hearts that arrived since you last sent one, so you can see what you
+// missed while muted or away. Sending a heart (it goes to everyone) clears
+// them. Kept in flash, so a restart or a flat battery doesn't lose them.
+struct UnreadStore {
+  uint16_t total;
+  uint8_t senders;                     // how many devices sent them (may be more than are listed)
+  UnreadFrom from[MAX_UNREAD_FROM];
+};
+UnreadStore unread = {};
+
+void unreadSave() {
+  prefs.begin("heartlink", false);
+  if (unread.total) prefs.putBytes("unread", &unread, sizeof unread);
+  else prefs.remove("unread");
+  prefs.end();
+}
+
+void unreadBegin() {
+  prefs.begin("heartlink", true);
+  if (prefs.getBytesLength("unread") != sizeof unread || prefs.getBytes("unread", &unread, sizeof unread) != sizeof unread) unread = {};
+  prefs.end();
+  if (unread.total) Serial.printf("%d unread heart(s)\n", unread.total);
+}
+
+void unreadAdd(const char *name) {
+  if (unread.total < 9999) unread.total++;
+  int listed = min((int)unread.senders, MAX_UNREAD_FROM);
+  int i = 0;
+  while (i < listed && strcmp(unread.from[i].name, name) != 0) i++;
+  if (i == listed) {
+    if (unread.senders < 255) unread.senders++;
+    if (i < MAX_UNREAD_FROM) {
+      copyText(unread.from[i].name, sizeof unread.from[i].name, name);
+      unread.from[i].count = 0;
+    }
+  }
+  if (i < MAX_UNREAD_FROM && unread.from[i].count < 9999) unread.from[i].count++;
+  unreadSave();
+}
+
+void unreadClear() {
+  if (!unread.total) return;
+  unread = {};
+  unreadSave();
 }
 
 void loadConfig() {
@@ -1443,6 +1537,7 @@ bool handleEvent(const Event &e, unsigned long now) {
     if ((int32_t)m.seq != p->lastHeartSeq) {
       p->lastHeartSeq = m.seq;
       copyText(lastFromName, sizeof lastFromName, p->name);
+      unreadAdd(p->name);
       Serial.printf("Heart from %s, by %s\n", p->name, e.via == VIA_RADIO ? "radio" : "internet");
       return true;
     }
@@ -2549,7 +2644,6 @@ bool pressUsed = false;           // that press opened Wi-Fi setup
 const unsigned long SHORT_PRESS_MS = 1000;      // shorter than this: send a heart
 const unsigned long HOLD_FOR_SETUP_MS = 5000;   // hold this long: Wi-Fi setup
 unsigned long lastActivity = 0;
-int sent = 0, received = 0;
 uint8_t brightness = 0;
 bool screenAsleep = false;   // the screen chip is asleep (it is while the screen is off)
 
@@ -2616,7 +2710,7 @@ void sendFrom(int x, int y, unsigned long now, const char *how) {
   wake(now);
   if (wasOff || !cfg.ok || portalActive) return;
   sendHeart(now);
-  sent++;
+  unreadClear();
   everSent = true;
   lastSendMs = now;
   sendX = x;
@@ -2653,6 +2747,7 @@ void setup() {
 
   powerBegin();
   muteBegin();
+  unreadBegin();
   imuBegin();
   if (chimeBegin()) Serial.println("Speaker ready");
   else Serial.println(CHIME_VOLUME > 0 ? "Speaker failed to start: no chime" : "Chime turned off");
@@ -2676,7 +2771,6 @@ void loop() {
   enrollPoll(now);         // joining with an invite code
 
   if (linkUpdate(now)) {
-    received++;
     beatStart = now;
     everBeat = true;
     wake(now);
@@ -2803,8 +2897,9 @@ void loop() {
   v.ringY = sendY;
   v.breath = 0.5f - 0.5f * cosf(now / 4000.0f * 2 * PI);
   v.showText = ((now - beatStart) / BLINK_MS) % 2 == 0;
-  v.sent = sent;
-  v.received = received;
+  v.unread = unread.total;
+  v.unreadSenders = unread.senders;
+  v.unreadFrom = unread.from;
   v.acked = sendAcked;
   v.expected = sendExpected;
   bool showResult = now - sendStateMs < RESULT_SHOW_MS;
