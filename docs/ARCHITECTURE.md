@@ -117,7 +117,7 @@ flowchart TB
     S3A["ESP32-S3<br/>16 MB flash, 8 MB PSRAM"]
     DISP["368x448 AMOLED<br/>SH8601 (v1) or CO5300 (v2)"]
     TOUCH["Touch: FT3168 (v1, 0x38)<br/>or CST820 (v2, 0x15)"]
-    EXP["TCA9554 IO expander 0x20<br/>screen and touch resets"]
+    EXP["TCA9554 IO expander 0x20<br/>screen and touch resets,<br/>PWR button on EXIO4"]
     CODEC["ES8311 audio codec 0x18"]
     AMP["Speaker amplifier<br/>enable: GPIO 46"]
     BOOTA["BOOT button<br/>GPIO 0"]
@@ -151,7 +151,7 @@ flowchart TB
     PROV["provisioningPoll()<br/>USB lines from the admin panel"]
     PORT["portalPoll()<br/>DNS + web server, while set-up is open"]
     ENR["enrollPoll()<br/>joining with an invite code"]
-    INPUT["Input<br/>AMOLED: touch every 20 ms (100 ms with the screen off)<br/>both: BOOT short press / 5 s hold"]
+    INPUT["Input<br/>AMOLED: touch every 20 ms (100 ms with the screen off)<br/>both: BOOT short press / 5 s hold<br/>AMOLED: PWR short press mutes (every 50 ms)"]
     LU["linkUpdate()<br/>verify, de-duplicate, peers,<br/>retries, HELLO, re-announce"]
     DRAW["Build View, drawView() to PSRAM canvas,<br/>flush() to the screen"]
     PROV --> PORT --> ENR --> LU --> INPUT --> DRAW
