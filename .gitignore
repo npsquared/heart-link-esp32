@@ -6,3 +6,5 @@ secrets.h
 tools/preview/build/
 /preview.png
 /turn.gif
+/faces.png
+/arrive.gif

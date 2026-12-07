@@ -4,7 +4,7 @@
 //  off size field
 //    0   2  magic    'H', '2'
 //    2   1  kind     1 HELLO, 2 HEART, 3 GOT_IT
-//    3   1  flags    0
+//    3   1  face     HEART: the sender's heartface (0 = classic); otherwise 0
 //    4   4  group    group id (8 hex digits), little-endian
 //    8   6  from     sender's MAC address
 //   14   6  to       GOT_IT: the heart's sender; otherwise zeros
