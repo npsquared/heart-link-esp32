@@ -25,6 +25,9 @@ Each device's top line shows how it's linked to the rest of its group:
 With three or more devices it shows counts, for example "2 of 3 online". For the full picture (protocol, firmware,
 security model, failure modes), see the [system design](../docs/ARCHITECTURE.md).
 
+Rather not run a server on your PC? Devices can use a hosted MQTT broker instead, without the admin panel or invite
+codes: see [Heart Link without your own server](../docs/WITHOUT-YOUR-OWN-SERVER.md).
+
 ## What you need
 
 - **Git for Windows**, which you already have. It includes `openssl`, which makes the certificates.
