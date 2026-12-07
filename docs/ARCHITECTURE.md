@@ -294,6 +294,11 @@ On a device that's already set up (BOOT held 5 s), the page instead lists the ne
 list without a restart, so the owner can add several networks in one visit; **Done** (`POST /done`) restarts the device, which then joins whichever network is in range.
 The list holds 6; adding a seventh forgets the oldest.
 
+The page also shows the heartfaces as a grid of pictures (`GET /face.bmp?f=<n>`, a 96×96 BMP drawn by the screen's
+own drawing code into a corner of the off-screen frame, which the next frame covers). Tapping one (`POST /face`)
+saves it in `Preferences` key `face` straight away, without a restart. A device shows its own face; when a heart
+arrives it flips over to the sender's face for `SENDER_FACE_MS` (4 s) and back.
+
 The setup network's password is 8 digits derived from the device id, shown only on the device's own screen, in
 text and as a standard Wi-Fi QR code, `WIFI:T:WPA;S:HeartLink-XXXX;P:<password>;;` (version 1-7, medium error correction, drawn with a quiet zone on a white
 square so phone cameras read it off the dark screen). The page closes 10 minutes after it was last used, and the
@@ -310,7 +315,7 @@ ESP-NOW payload or an MQTT binary payload. Integers are little-endian.
 |---|---|---|---|
 | 0 | 2 | `magic` | `'H' '2'` |
 | 2 | 1 | `kind` | `1` HELLO, `2` HEART, `3` GOT_IT |
-| 3 | 1 | `flags` | 0 |
+| 3 | 1 | `face` | HEART: the sender's heartface, an index into `FACES` in the sketch (0 = classic). 0 in other messages. Was `flags`, always 0, so older firmware, the stick and the admin panel send the classic face, and ignore this byte when they receive it. A receiver shows a number it doesn't know as the classic face |
 | 4 | 4 | `group` | group id |
 | 8 | 6 | `from` | sender's MAC address (the admin panel's test hearts use `02:00:00:00:00:00`) |
 | 14 | 6 | `to` | GOT_IT: the heart's sender; otherwise zeros |

@@ -103,7 +103,7 @@ uint8_t touchAddr = 0;
 // Types for the LINK section further down. They're up here because the
 // Arduino IDE declares every function near the top of the sketch, and those
 // declarations need these types to exist already.
-#define FW_VERSION_TEXT "2.4.0"   // raise this for every update you push from the admin panel
+#define FW_VERSION_TEXT "2.5.0"   // raise this for every update you push from the admin panel
 const char *FW_VERSION = FW_VERSION_TEXT;
 // The admin panel reads which board and version a firmware file is for from
 // this marker, and a device only installs a file that carries the marker for
@@ -150,7 +150,7 @@ enum : uint8_t { MSG_HELLO = 1, MSG_HEART = 2, MSG_GOT_IT = 3 };
 struct __attribute__((packed)) LinkMsg {
   uint8_t  magic[2];   // 'H', '2'
   uint8_t  kind;       // MSG_...
-  uint8_t  flags;      // 0
+  uint8_t  face;       // HEART: the sender's heartface (0 = classic, also from older devices); otherwise 0
   uint32_t group;      // group id
   uint8_t  from[6];    // sender's MAC address
   uint8_t  to[6];      // GOT_IT: who sent the heart; otherwise zeros
@@ -256,7 +256,6 @@ const uint16_t COL_FAINT   = RGB565(55, 55, 65);    // dark grey: unlit Wi-Fi ba
 const uint16_t COL_BATT        = RGB565(80, 80, 95);   // the battery's level, dark so its number shows
 const uint16_t COL_BATT_CHARGE = RGB565(20, 120, 55);  // ... while charging (dark green)
 const uint16_t COL_BATT_LOW    = RGB565(120, 35, 20);  // ... when low (dark orange)
-const uint8_t HEART_RGB[3] = {230, 20, 40};    // red
 const uint8_t FLASH_RGB[3] = {255, 170, 190};  // the light pink it flashes to when you send
 
 const int   HEART_X    = SCREEN_W / 2;
@@ -277,6 +276,10 @@ const float JELLY_AMOUNT = 0.025;  // how much the heart squashes for each rad/s
 const float JELLY_MAX    = 0.12;   // at most 12% wider and shorter
 const float JELLY_FREQ   = 26;     // how fast the jelly jiggles
 const float JELLY_DAMP   = 0.25;   // lower = jiggles for longer
+
+// ---- SETTINGS: heartfaces ----
+const unsigned long SENDER_FACE_MS = 4000;  // a heart that arrives shows its sender's face this long
+const unsigned long FACE_FLIP_MS = 360;     // ... flipping over to it and back like a coin
 
 const unsigned long SPARK_LIFE_MS = 1400;   // how long a floating heart lasts
 const int MAX_SPARKS = 24;
@@ -336,6 +339,8 @@ struct View {
   float tilt;        // the heart is turned this far to stay upright (radians, anticlockwise)
   float squash;      // ... and squashed this much while it swings
   float flash;       // 0-1: the heart lights up for a moment after you send
+  int   face;        // which heartface to draw (FACES)
+  float edgeOn;      // 0 = facing you, 1 = edge-on, half way through flipping to another face
   float ring;        // 0-1: how far the ring around your finger has spread, or -1 for no ring
   int   ringX, ringY;
   const char *fromName;  // who sent the heart that's beating
@@ -353,6 +358,59 @@ struct View {
   int   battery;     // battery level 0-100, or -1: no battery
   bool  charging;    // the battery is charging
   bool  muted;       // the chime is muted (PWR button): a crossed-out speaker
+};
+
+// ---- Heartfaces ----
+// Each device has a heartface: how its heart looks. It's shown on the device
+// itself, and for a few seconds on the others when it sends them a heart.
+// Chosen on the Wi-Fi setup page. A face's number travels with the heart, so
+// never reorder this list: add new faces at the end.
+enum Paint : uint8_t { PAINT_SOLID, PAINT_FADE, PAINT_RAINBOW, PAINT_RIBS };
+
+struct HeartFace {
+  const char *name;
+  Paint paint;
+  uint8_t rgb[3];     // its colour (PAINT_FADE: at the top)
+  uint8_t rgb2[3];    // PAINT_FADE: at the bottom
+  uint8_t spark[3];   // the little hearts that float up when you send
+  bool shine;         // a shine on the upper left lobe
+  float scale;        // under 1 for faces with ears, hats or wings, so they fit
+  float lift;         // ... and moved down this far (heart units), to make room above
+};
+
+const HeartFace FACES[] = {
+  //  name             paint          colour            bottom colour     floating hearts   shine  scale  lift
+  {"Classic",        PAINT_SOLID,   {230, 20, 40},    {0, 0, 0},        {255, 120, 160},  true,  1.00f, 0.00f},
+  {"Cutie",          PAINT_SOLID,   {255, 120, 170},  {0, 0, 0},        {255, 160, 200},  true,  1.00f, 0.00f},
+  {"Lovestruck",     PAINT_SOLID,   {255, 196, 40},   {0, 0, 0},        {255, 60, 90},    true,  1.00f, 0.00f},
+  {"Cheeky",         PAINT_SOLID,   {255, 140, 40},   {0, 0, 0},        {255, 190, 90},   true,  1.00f, 0.00f},
+  {"Too cool",       PAINT_SOLID,   {150, 70, 230},   {0, 0, 0},        {190, 140, 255},  false, 1.00f, 0.00f},
+  {"Smooch",         PAINT_SOLID,   {255, 170, 200},  {0, 0, 0},        {240, 40, 90},    true,  1.00f, 0.00f},
+  {"Cupid's arrow",  PAINT_SOLID,   {225, 30, 95},    {0, 0, 0},        {255, 210, 90},   true,  0.84f, 0.00f},
+  {"Rainbow",        PAINT_RAINBOW, {0, 0, 0},        {0, 0, 0},        {255, 255, 255},  true,  1.00f, 0.00f},
+  {"Golden",         PAINT_FADE,    {255, 232, 130},  {205, 125, 15},   {255, 220, 110},  true,  0.90f, 0.00f},
+  {"Starry night",   PAINT_FADE,    {120, 50, 180},   {20, 25, 100},    {170, 190, 255},  false, 1.00f, 0.00f},
+  {"Love bug",       PAINT_SOLID,   {225, 30, 35},    {0, 0, 0},        {255, 110, 110},  false,  0.84f, 0.28f},
+  {"Kitty",          PAINT_SOLID,   {250, 236, 226},  {0, 0, 0},        {255, 170, 200},  false, 0.88f, 0.18f},
+  {"Angel",          PAINT_SOLID,   {255, 205, 220},  {0, 0, 0},        {255, 230, 140},  true,  0.78f, 0.22f},
+  {"Little devil",   PAINT_SOLID,   {210, 25, 60},    {0, 0, 0},        {255, 90, 40},    true,  0.84f, 0.18f},
+  {"Santa hat",      PAINT_SOLID,   {230, 30, 45},    {0, 0, 0},        {255, 255, 255},  false, 0.82f, 0.28f},
+  {"Reindeer",       PAINT_SOLID,   {160, 95, 50},    {0, 0, 0},        {255, 80, 80},    false, 0.82f, 0.28f},
+  {"Pumpkin",        PAINT_RIBS,    {255, 125, 20},   {0, 0, 0},        {255, 200, 60},   false, 0.94f, 0.08f},
+  {"Frosty",         PAINT_FADE,    {215, 245, 255},  {60, 140, 230},   {200, 240, 255},  true,  1.00f, 0.00f},
+};
+const int FACE_COUNT = sizeof FACES / sizeof FACES[0];
+
+// Where a heartface is drawn: maps "heart units" (the maths heart: x right,
+// y up, the notch at (0, 1) and the tip at (0, -1)) onto the screen
+struct Pen {
+  float cx, cy;       // the screen point the heart turns around
+  float tilt, c, s;   // turned anticlockwise by tilt (c, s: its cosine and sine)
+  float wide, tall;   // pixels per heart unit, across and up
+  float mid;          // the heart-units y that sits at (cx, cy)
+  float flash;        // 0-1: lit up just after you send
+  const HeartFace *face;
+  unsigned long now;  // for blinking and twinkling
 };
 
 // Arduino adds declarations of every function just above the first one in
@@ -387,11 +445,11 @@ uint16_t mixColor(const uint8_t a[3], const uint8_t b[3], float f) {
                 (int)(a[2] + (b[2] - a[2]) * f));
 }
 
-// The floating hearts' pink, faded towards black (f = 1 full, 0 black)
-uint16_t sparkShade(float f) {
+// The floating hearts' colour, faded towards black (f = 1 full, 0 black)
+uint16_t sparkShade(const uint8_t rgb[3], float f) {
   if (f < 0) f = 0;
   if (f > 1) f = 1;
-  return RGB565((int)(255 * f), (int)(120 * f), (int)(160 * f));
+  return RGB565((int)(rgb[0] * f), (int)(rgb[1] * f), (int)(rgb[2] * f));
 }
 
 // ---- Smooth text ----
@@ -519,28 +577,8 @@ void drawRing(int x, int y, float age) {
   for (int i = 0; i < 3; i++) gfx->drawCircle(x, y, r - i, color);   // 3 pixels thick
 }
 
-// A filled ellipse turned anticlockwise by `tilt` (the heart's shine)
-void fillTiltedEllipse(int cx, int cy, float rx, float ry, float tilt, uint16_t color) {
-  int reach = max(rx, ry) + 1;
-  float c = cosf(tilt), s = sinf(tilt);
-  for (int py = cy - reach; py <= cy + reach; py++) {
-    float dy = cy - py;
-    int runStart = -1;
-    for (int px = cx - reach; px <= cx + reach + 1; px++) {
-      float dx = px - cx;
-      float x = (c * dx + s * dy) / rx, y = (c * dy - s * dx) / ry;
-      bool inside = px <= cx + reach && x * x + y * y <= 1;
-      if (inside && runStart < 0) runStart = px;
-      if (!inside && runStart >= 0) {
-        gfx->drawFastHLine(runStart, py, px - runStart, color);
-        runStart = -1;
-      }
-    }
-  }
-}
-
 // The floating hearts drift "up" the way the big heart points
-void drawSparks(unsigned long now, float tilt) {
+void drawSparks(unsigned long now, float tilt, const uint8_t rgb[3]) {
   float c = cosf(tilt), sn = sinf(tilt);
   for (auto &s : sparks) {
     if (!s.alive || now - s.born >= SPARK_LIFE_MS) continue;
@@ -550,8 +588,482 @@ void drawSparks(unsigned long now, float tilt) {
     float up = -(s.vy * t - 60 * t * t);           // speeds up as it floats away
     float x = s.x + c * right - sn * up;
     float y = s.y - (sn * right + c * up);
-    drawHeart(x, y, 11 * (1 - 0.5f * age), sparkShade(1 - age), tilt);
+    drawHeart(x, y, 11 * (1 - 0.5f * age), sparkShade(rgb, 1 - age), tilt);
   }
+}
+
+// ---- Heartfaces: drawing ----
+
+const HeartFace &faceOf(int id) {
+  return FACES[id >= 0 && id < FACE_COUNT ? id : 0];
+}
+
+// Heart units -> a screen pixel
+void penPoint(const Pen &p, float x, float y, int &px, int &py) {
+  float lx = x * p.wide, ly = (y - p.mid) * p.tall;
+  px = (int)floorf(p.cx + p.c * lx - p.s * ly + 0.5f);
+  py = (int)floorf(p.cy - (p.s * lx + p.c * ly) + 0.5f);
+}
+
+// A filled ellipse centred on (x, y), turned anticlockwise by rot (all in heart units)
+void penEllipse(const Pen &p, float x, float y, float rx, float ry, float rot, uint16_t color) {
+  int px0, py0;
+  penPoint(p, x, y, px0, py0);
+  int reach = (int)(fmaxf(rx, ry) * fmaxf(p.wide, p.tall)) + 2;
+  float cr = cosf(rot), sr = sinf(rot);
+  for (int py = py0 - reach; py <= py0 + reach; py++) {
+    if (py < 0 || py >= SCREEN_H) continue;
+    float dy = p.cy - py;   // up is positive
+    int runStart = -1;
+    for (int px = px0 - reach; px <= px0 + reach + 1; px++) {
+      float dx = px - p.cx;
+      float hx = (p.c * dx + p.s * dy) / p.wide - x, hy = (p.c * dy - p.s * dx) / p.tall + p.mid - y;
+      float ex = (cr * hx + sr * hy) / rx, ey = (cr * hy - sr * hx) / ry;
+      bool inside = px <= px0 + reach && ex * ex + ey * ey <= 1;
+      if (inside && runStart < 0) runStart = px;
+      if (!inside && runStart >= 0) {
+        gfx->drawFastHLine(runStart, py, px - runStart, color);
+        runStart = -1;
+      }
+    }
+  }
+}
+
+void penCircle(const Pen &p, float x, float y, float r, uint16_t color) {
+  penEllipse(p, x, y, r, r, 0, color);
+}
+
+void penTri(const Pen &p, float x1, float y1, float x2, float y2, float x3, float y3, uint16_t color) {
+  int ax, ay, bx, by, cx, cy;
+  penPoint(p, x1, y1, ax, ay);
+  penPoint(p, x2, y2, bx, by);
+  penPoint(p, x3, y3, cx, cy);
+  gfx->fillTriangle(ax, ay, bx, by, cx, cy, color);
+}
+
+// A line w thick, with round ends
+void penLine(const Pen &p, float x1, float y1, float x2, float y2, float w, uint16_t color) {
+  float dx = x2 - x1, dy = y2 - y1, len = sqrtf(dx * dx + dy * dy);
+  if (len > 0) {
+    float nx = -dy / len * w / 2, ny = dx / len * w / 2;
+    penTri(p, x1 + nx, y1 + ny, x2 + nx, y2 + ny, x2 - nx, y2 - ny, color);
+    penTri(p, x1 + nx, y1 + ny, x2 - nx, y2 - ny, x1 - nx, y1 - ny, color);
+  }
+  penCircle(p, x1, y1, w / 2, color);
+  penCircle(p, x2, y2, w / 2, color);
+}
+
+// Part of a circle's edge, from angle a0 to a1 (degrees, anticlockwise from
+// the right): a smile is 200 to 340
+void penArc(const Pen &p, float x, float y, float r, float a0, float a1, float w, uint16_t color) {
+  const int STEPS = 8;
+  float px = x + r * cosf(a0 * DEG_TO_RAD), py = y + r * sinf(a0 * DEG_TO_RAD);
+  for (int i = 1; i <= STEPS; i++) {
+    float a = (a0 + (a1 - a0) * i / STEPS) * DEG_TO_RAD;
+    float nx = x + r * cosf(a), ny = y + r * sinf(a);
+    penLine(p, px, py, nx, ny, w, color);
+    px = nx;
+    py = ny;
+  }
+}
+
+// A filled slice of an ellipse, from angle a0 to a1 (180 to 360: its lower half)
+void penPie(const Pen &p, float x, float y, float rx, float ry, float a0, float a1, uint16_t color) {
+  const int STEPS = 12;
+  float px = x + rx * cosf(a0 * DEG_TO_RAD), py = y + ry * sinf(a0 * DEG_TO_RAD);
+  for (int i = 1; i <= STEPS; i++) {
+    float a = (a0 + (a1 - a0) * i / STEPS) * DEG_TO_RAD;
+    float nx = x + rx * cosf(a), ny = y + ry * sinf(a);
+    penTri(p, x, y, px, py, nx, ny, color);
+    px = nx;
+    py = ny;
+  }
+}
+
+// A star with `points` points, r from its middle to a point; inner says how
+// thin the points are
+void penStar(const Pen &p, float x, float y, float r, int points, float inner, uint16_t color) {
+  float step = 2 * HALF_TURN / points;
+  for (int i = 0; i < points; i++) {
+    float a = HALF_TURN / 2 + i * step;
+    float ox = x + r * cosf(a), oy = y + r * sinf(a);
+    float lx = x + r * inner * cosf(a - step / 2), ly = y + r * inner * sinf(a - step / 2);
+    float rx = x + r * inner * cosf(a + step / 2), ry = y + r * inner * sinf(a + step / 2);
+    penTri(p, x, y, lx, ly, ox, oy, color);
+    penTri(p, x, y, ox, oy, rx, ry, color);
+  }
+}
+
+// A little upright heart (size: heart units from its middle to its sides)
+void penHeart(const Pen &p, float x, float y, float size, uint16_t color) {
+  int px, py;
+  penPoint(p, x, y, px, py);
+  drawHeart(px, py, size * (p.wide + p.tall) / 2, color, p.tilt);
+}
+
+uint16_t rgbColor(const uint8_t c[3]) {
+  return RGB565(c[0], c[1], c[2]);
+}
+
+// The heart's own colour at (x, y), lit up by p.flash
+uint16_t faceColorAt(const Pen &p, float x, float y) {
+  static const uint8_t RAINBOW[6][3] = {{235, 35, 50}, {255, 140, 30}, {255, 225, 40},
+                                        {50, 200, 90}, {40, 130, 245}, {150, 70, 225}};
+  const HeartFace &f = *p.face;
+  float down = fminf(fmaxf((1.24f - y) / 2.24f, 0), 1);   // 0 at the top of the lobes, 1 at the tip
+  uint8_t c[3];
+  for (int i = 0; i < 3; i++) {
+    float v = f.rgb[i];
+    if (f.paint == PAINT_FADE) v = f.rgb[i] + (f.rgb2[i] - f.rgb[i]) * down;
+    if (f.paint == PAINT_RAINBOW) v = RAINBOW[min((int)(down * 6), 5)][i];
+    if (f.paint == PAINT_RIBS) v *= 0.68f + 0.32f * sqrtf(fabsf(cosf(x * 4.2f)));   // a pumpkin's ribs
+    c[i] = (uint8_t)(v + (FLASH_RGB[i] - v) * p.flash);
+  }
+  return rgbColor(c);
+}
+
+// The heart itself, in its colour or pattern. Patterns change only from top
+// to bottom (or for PAINT_RIBS, side to side), so their colours are worked
+// out once into a table: quick enough for every frame.
+void faceBody(const Pen &p) {
+  bool solid = p.face->paint == PAINT_SOLID, ribs = p.face->paint == PAINT_RIBS;
+  uint16_t solidColor = faceColorAt(p, 0, 0);
+  const int SHADES = 64;
+  uint16_t shade[SHADES];
+  if (!solid) {
+    for (int i = 0; i < SHADES; i++) {
+      float f = (i + 0.5f) / SHADES;
+      shade[i] = ribs ? faceColorAt(p, -1.2f + 2.4f * f, 0) : faceColorAt(p, 0, 1.24f - 2.24f * f);
+    }
+  }
+  uint16_t *fb = gfx->getFramebuffer();
+  int reach = (int)((1.26f + fabsf(p.mid - 0.12f)) * fmaxf(p.wide, p.tall)) + 2;
+  int cx = (int)p.cx, cy = (int)p.cy;
+  for (int py = cy - reach; py <= cy + reach; py++) {
+    if (py < 0 || py >= SCREEN_H) continue;
+    float dy = p.cy - py;   // up is positive
+    int runStart = -1;
+    for (int px = cx - reach; px <= cx + reach + 1; px++) {
+      float dx = px - p.cx;
+      float x = (p.c * dx + p.s * dy) / p.wide, y = (p.c * dy - p.s * dx) / p.tall + p.mid;
+      bool inside = px <= cx + reach && insideHeart(x, y);
+      if (!solid) {   // a pattern: colour each pixel
+        if (inside && px >= 0 && px < SCREEN_W) {
+          float f = ribs ? (x + 1.2f) / 2.4f : (1.24f - y) / 2.24f;
+          uint16_t color = shade[min(max((int)(f * SHADES), 0), SHADES - 1)];
+          if (fb) fb[py * SCREEN_W + px] = color;
+          else gfx->drawPixel(px, py, color);
+        }
+        continue;
+      }
+      if (inside && runStart < 0) runStart = px;
+      if (!inside && runStart >= 0) {
+        gfx->drawFastHLine(runStart, py, px - runStart, solidColor);
+        runStart = -1;
+      }
+    }
+  }
+}
+
+// ---- Bits that faces share ----
+const uint16_t FACE_INK   = RGB565(45, 20, 30);    // eyes and mouths
+const uint16_t FACE_WHITE = RGB565(255, 255, 255);
+
+// Eyes blink for a moment every few seconds
+bool blinking(unsigned long now) {
+  return now % 4300 < 140;
+}
+
+// Two round eyes with a sparkle, at (-x, y) and (x, y)
+void faceEyes(const Pen &p, float x, float y, float r) {
+  for (int side = -1; side <= 1; side += 2) {
+    if (blinking(p.now)) {
+      penLine(p, side * x - r * 0.8f, y, side * x + r * 0.8f, y, 0.045f, FACE_INK);
+      continue;
+    }
+    penEllipse(p, side * x, y, r * 0.82f, r, 0, FACE_INK);
+    penCircle(p, side * x + r * 0.3f, y + r * 0.38f, r * 0.3f, FACE_WHITE);
+  }
+}
+
+void faceCheeks(const Pen &p, float x, float y, uint16_t color) {
+  penEllipse(p, -x, y, 0.13f, 0.075f, 0, color);
+  penEllipse(p, x, y, 0.13f, 0.075f, 0, color);
+}
+
+// A twinkle, 0.6-1, different for each `seed`
+float twinkle(unsigned long now, int seed) {
+  return 0.8f + 0.2f * sinf(now / 260.0f + seed * 1.7f);
+}
+
+// ---- Each face's extras ----
+// Drawn behind the heart (ears, wings, horns...): only what sticks out shows
+void faceBehind(int id, const Pen &p) {
+  switch (id) {
+    case 6: {   // Cupid's arrow: the shaft goes right through
+      penLine(p, -1.38f, -0.52f, 1.22f, 0.78f, 0.075f, RGB565(255, 205, 90));
+      break;
+    }
+    case 10: {   // Love bug: head and feelers
+      uint16_t black = RGB565(25, 20, 30);
+      for (int side = -1; side <= 1; side += 2) {
+        penLine(p, side * 0.08f, 1.2f, side * 0.32f, 1.52f, 0.04f, black);
+        penCircle(p, side * 0.32f, 1.52f, 0.07f, black);
+      }
+      penEllipse(p, 0, 1.08f, 0.25f, 0.18f, 0, black);
+      break;
+    }
+    case 11: {   // Kitty: ears
+      uint16_t fur = rgbColor(p.face->rgb), inner = RGB565(255, 170, 195);
+      for (int side = -1; side <= 1; side += 2) {
+        penTri(p, side * 0.98f, 0.82f, side * 0.22f, 1.12f, side * 0.8f, 1.62f, fur);
+        penTri(p, side * 0.82f, 0.98f, side * 0.4f, 1.14f, side * 0.74f, 1.44f, inner);
+      }
+      break;
+    }
+    case 12: {   // Angel: wings and a halo
+      for (int side = -1; side <= 1; side += 2) {
+        const float feathers[3][5] = {{1.12f, 0.78f, 0.34f, 0.13f, 0.55f},   // x, y, length, width, slant
+                                      {1.2f, 0.52f, 0.32f, 0.12f, 0.28f},
+                                      {1.14f, 0.28f, 0.26f, 0.1f, 0.0f}};
+        for (auto &f : feathers) penEllipse(p, side * f[0], f[1], f[2] + 0.03f, f[3] + 0.03f, side * f[4], RGB565(190, 195, 220));
+        for (auto &f : feathers) penEllipse(p, side * f[0], f[1], f[2], f[3], side * f[4], RGB565(248, 248, 255));
+      }
+      penEllipse(p, 0, 1.48f, 0.44f, 0.13f, 0, RGB565(255, 210, 70));
+      penEllipse(p, 0, 1.48f, 0.31f, 0.06f, 0, COL_BG);
+      break;
+    }
+    case 13: {   // Little devil: horns and a tail
+      uint16_t horn = RGB565(150, 10, 35), tail = rgbColor(p.face->rgb);
+      for (int side = -1; side <= 1; side += 2) penTri(p, side * 0.8f, 1.0f, side * 0.36f, 1.17f, side * 0.86f, 1.6f, horn);
+      penLine(p, 0.0f, -0.85f, 0.42f, -1.08f, 0.08f, tail);
+      penLine(p, 0.42f, -1.08f, 0.85f, -0.92f, 0.08f, tail);
+      penLine(p, 0.85f, -0.92f, 1.02f, -0.62f, 0.08f, tail);
+      penTri(p, 1.1f, -0.3f, 0.85f, -0.62f, 1.22f, -0.7f, tail);
+      break;
+    }
+    case 15: {   // Reindeer: antlers and ears
+      uint16_t antler = RGB565(220, 175, 115), ear = RGB565(190, 120, 70);
+      for (int side = -1; side <= 1; side += 2) {
+        penLine(p, side * 0.45f, 1.05f, side * 0.72f, 1.66f, 0.075f, antler);
+        penLine(p, side * 0.56f, 1.3f, side * 0.94f, 1.42f, 0.065f, antler);
+        penLine(p, side * 0.66f, 1.52f, side * 0.46f, 1.78f, 0.06f, antler);
+        penEllipse(p, side * 1.1f, 0.95f, 0.26f, 0.11f, side * 0.45f, ear);
+      }
+      break;
+    }
+    case 16:   // Pumpkin: stem and leaf
+      penLine(p, 0, 0.92f, 0.07f, 1.32f, 0.13f, RGB565(70, 135, 40));
+      penEllipse(p, 0.3f, 1.2f, 0.17f, 0.07f, 0.45f, RGB565(100, 190, 70));
+      break;
+  }
+}
+
+// Drawn on the heart
+void faceFront(int id, const Pen &p) {
+  switch (id) {
+    case 1:   // Cutie
+      faceCheeks(p, 0.62f, 0.04f, RGB565(255, 80, 135));
+      faceEyes(p, 0.36f, 0.3f, 0.13f);
+      penArc(p, 0, 0.06f, 0.14f, 205, 335, 0.05f, FACE_INK);
+      break;
+    case 2:   // Lovestruck: heart eyes and a big grin
+      penHeart(p, -0.38f, 0.33f, 0.2f, RGB565(230, 25, 60));
+      penHeart(p, 0.38f, 0.33f, 0.2f, RGB565(230, 25, 60));
+      penPie(p, 0, 0.0f, 0.38f, 0.32f, 180, 360, RGB565(120, 30, 25));
+      penEllipse(p, 0, -0.24f, 0.17f, 0.075f, 0, RGB565(255, 105, 115));
+      break;
+    case 3:   // Cheeky: a wink and a tongue
+      if (blinking(p.now)) penLine(p, -0.46f, 0.3f, -0.26f, 0.3f, 0.045f, FACE_INK);
+      else {
+        penEllipse(p, -0.36f, 0.3f, 0.105f, 0.13f, 0, FACE_INK);
+        penCircle(p, -0.32f, 0.35f, 0.04f, FACE_WHITE);
+      }
+      penArc(p, 0.36f, 0.24f, 0.12f, 20, 160, 0.055f, FACE_INK);
+      penEllipse(p, 0.1f, -0.27f, 0.11f, 0.14f, 0, RGB565(255, 90, 125));
+      penLine(p, 0.1f, -0.2f, 0.1f, -0.33f, 0.025f, RGB565(200, 45, 85));
+      penArc(p, 0, 0.1f, 0.3f, 205, 335, 0.055f, FACE_INK);
+      break;
+    case 4: {   // Too cool: sunglasses and a smirk
+      uint16_t lens = RGB565(15, 15, 25), glint = RGB565(170, 170, 230);
+      penLine(p, -0.66f, 0.45f, 0.66f, 0.45f, 0.06f, lens);
+      for (int side = -1; side <= 1; side += 2) {
+        penEllipse(p, side * 0.36f, 0.33f, 0.26f, 0.17f, 0, lens);
+        penLine(p, side * 0.36f - 0.15f, 0.31f, side * 0.36f - 0.07f, 0.41f, 0.035f, glint);
+      }
+      penArc(p, 0.12f, 0.06f, 0.2f, 215, 320, 0.05f, FACE_INK);
+      break;
+    }
+    case 5: {   // Smooch: closed eyes and a kiss
+      uint16_t lips = RGB565(225, 20, 70);
+      faceCheeks(p, 0.62f, 0.06f, RGB565(255, 110, 150));
+      for (int side = -1; side <= 1; side += 2) {
+        penArc(p, side * 0.36f, 0.38f, 0.11f, 200, 340, 0.05f, FACE_INK);
+        penLine(p, side * 0.46f, 0.34f, side * 0.53f, 0.29f, 0.035f, FACE_INK);
+      }
+      penEllipse(p, -0.085f, -0.12f, 0.12f, 0.07f, 0.35f, lips);
+      penEllipse(p, 0.085f, -0.12f, 0.12f, 0.07f, -0.35f, lips);
+      penEllipse(p, 0, -0.22f, 0.17f, 0.085f, 0, lips);
+      penLine(p, -0.14f, -0.175f, 0.14f, -0.175f, 0.02f, RGB565(140, 0, 40));
+      penHeart(p, 0.5f, -0.32f, 0.1f, lips);
+      break;
+    }
+    case 6: {   // Cupid's arrow: the head and the feathers, outside the heart
+      const float ax = -1.38f, ay = -0.52f, bx = 1.22f, by = 0.78f;
+      float len = sqrtf((bx - ax) * (bx - ax) + (by - ay) * (by - ay));
+      float dx = (bx - ax) / len, dy = (by - ay) / len, nx = -dy, ny = dx;
+      penTri(p, bx + dx * 0.3f, by + dy * 0.3f, bx + nx * 0.15f, by + ny * 0.15f, bx - nx * 0.15f, by - ny * 0.15f,
+             RGB565(255, 205, 90));
+      for (int k = 0; k < 2; k++) {
+        float t = 0.04f + k * 0.16f;
+        for (int side = -1; side <= 1; side += 2)
+          penTri(p, ax + dx * t, ay + dy * t, ax + dx * (t + 0.2f), ay + dy * (t + 0.2f),
+                 ax + dx * (t - 0.06f) + side * nx * 0.16f, ay + dy * (t - 0.06f) + side * ny * 0.16f, RGB565(255, 235, 240));
+      }
+      break;
+    }
+    case 8: {   // Golden: sparkles
+      const float spots[5][3] = {{-1.02f, 1.18f, 0.2f}, {1.12f, 0.02f, 0.15f}, {0.98f, 1.32f, 0.12f},
+                                 {-0.98f, -0.5f, 0.12f}, {0.42f, 0.78f, 0.13f}};
+      for (int i = 0; i < 5; i++) penStar(p, spots[i][0], spots[i][1], spots[i][2] * twinkle(p.now, i), 4, 0.28f, RGB565(255, 250, 215));
+      break;
+    }
+    case 9: {   // Starry night: a crescent moon and stars
+      penCircle(p, 0.42f, 0.62f, 0.2f, RGB565(255, 235, 150));
+      penCircle(p, 0.51f, 0.69f, 0.17f, faceColorAt(p, 0.51f, 0.69f));
+      const float stars[10][2] = {{-0.62f, 0.72f}, {-0.28f, 0.98f}, {-0.8f, 0.32f}, {-0.28f, 0.42f}, {0.12f, 0.2f},
+                                  {0.66f, 0.12f}, {-0.42f, -0.12f}, {0.28f, -0.32f}, {-0.05f, -0.62f}, {0.82f, 0.5f}};
+      for (int i = 0; i < 10; i++) penCircle(p, stars[i][0], stars[i][1], (i % 3 ? 0.028f : 0.042f) * twinkle(p.now, i), FACE_WHITE);
+      penStar(p, -0.48f, 0.5f, 0.11f * twinkle(p.now, 11), 4, 0.3f, FACE_WHITE);
+      penStar(p, 0.2f, -0.06f, 0.09f * twinkle(p.now, 12), 4, 0.3f, FACE_WHITE);
+      break;
+    }
+    case 10: {   // Love bug: spots, wing line and eyes
+      uint16_t black = RGB565(25, 20, 30);
+      penLine(p, 0, 0.96f, 0, -0.96f, 0.045f, black);
+      const float spots[3][3] = {{0.48f, 0.66f, 0.15f}, {0.62f, 0.14f, 0.13f}, {0.3f, -0.36f, 0.12f}};
+      for (auto &s : spots) {
+        penCircle(p, -s[0], s[1], s[2], black);
+        penCircle(p, s[0], s[1], s[2], black);
+      }
+      penCircle(p, -0.09f, 1.14f, 0.04f, FACE_WHITE);
+      penCircle(p, 0.09f, 1.14f, 0.04f, FACE_WHITE);
+      break;
+    }
+    case 11: {   // Kitty: eyes, nose, whiskers and a "w" mouth
+      uint16_t whisker = RGB565(140, 125, 125);
+      faceCheeks(p, 0.6f, -0.12f, RGB565(255, 180, 200));
+      for (int side = -1; side <= 1; side += 2) {
+        penLine(p, side * 0.44f, 0.1f, side * 0.95f, 0.2f, 0.025f, whisker);
+        penLine(p, side * 0.44f, 0.02f, side * 0.98f, 0.0f, 0.025f, whisker);
+        penLine(p, side * 0.44f, -0.06f, side * 0.9f, -0.2f, 0.025f, whisker);
+      }
+      faceEyes(p, 0.34f, 0.34f, 0.12f);
+      penTri(p, -0.075f, 0.14f, 0.075f, 0.14f, 0, 0.05f, RGB565(255, 120, 150));
+      penArc(p, -0.065f, 0.04f, 0.065f, 200, 360, 0.035f, FACE_INK);
+      penArc(p, 0.065f, 0.04f, 0.065f, 180, 340, 0.035f, FACE_INK);
+      break;
+    }
+    case 12:   // Angel: peaceful closed eyes
+      faceCheeks(p, 0.6f, 0.06f, RGB565(255, 140, 170));
+      penArc(p, -0.34f, 0.36f, 0.11f, 200, 340, 0.05f, FACE_INK);
+      penArc(p, 0.34f, 0.36f, 0.11f, 200, 340, 0.05f, FACE_INK);
+      penArc(p, 0, 0.1f, 0.15f, 210, 330, 0.05f, FACE_INK);
+      break;
+    case 13:   // Little devil: eyebrows, eyes and a grin with a fang
+      for (int side = -1; side <= 1; side += 2) penLine(p, side * 0.54f, 0.52f, side * 0.2f, 0.42f, 0.055f, FACE_INK);
+      faceEyes(p, 0.35f, 0.28f, 0.1f);
+      penArc(p, 0, 0.12f, 0.33f, 205, 335, 0.055f, FACE_INK);
+      penTri(p, 0.1f, -0.17f, 0.21f, -0.15f, 0.16f, -0.28f, FACE_WHITE);
+      break;
+    case 14: {   // Santa hat
+      uint16_t hat = RGB565(185, 10, 30), fur = RGB565(245, 245, 250);
+      faceCheeks(p, 0.6f, 0.04f, RGB565(255, 130, 140));
+      faceEyes(p, 0.34f, 0.3f, 0.12f);
+      penArc(p, 0, 0.08f, 0.18f, 205, 335, 0.05f, FACE_INK);
+      penTri(p, -0.86f, 0.98f, 0.82f, 1.06f, 0.12f, 1.78f, hat);
+      penTri(p, 0.12f, 1.78f, 0.5f, 1.2f, 0.88f, 1.52f, hat);
+      penLine(p, -0.94f, 0.98f, 0.9f, 1.06f, 0.24f, fur);
+      penCircle(p, 0.9f, 1.52f, 0.15f, fur);
+      break;
+    }
+    case 15:   // Reindeer: eyes and a shiny red nose
+      faceEyes(p, 0.34f, 0.36f, 0.11f);
+      penArc(p, 0, 0.0f, 0.3f, 235, 305, 0.045f, FACE_INK);
+      penCircle(p, 0, 0.04f, 0.16f, RGB565(235, 25, 35));
+      penCircle(p, -0.05f, 0.09f, 0.045f, RGB565(255, 170, 170));
+      break;
+    case 16: {   // Pumpkin: a glowing jack-o'-lantern face
+      uint16_t glow = RGB565(255, 230, 90);
+      penTri(p, -0.56f, 0.18f, -0.16f, 0.18f, -0.36f, 0.5f, glow);
+      penTri(p, 0.56f, 0.18f, 0.16f, 0.18f, 0.36f, 0.5f, glow);
+      penTri(p, -0.08f, 0.02f, 0.08f, 0.02f, 0, 0.14f, glow);
+      penPie(p, 0, -0.1f, 0.5f, 0.32f, 180, 360, glow);
+      const float teeth[3][4] = {{-0.26f, -0.1f, -0.13f, -0.2f}, {0.13f, -0.1f, 0.26f, -0.2f}, {-0.06f, -0.32f, 0.06f, -0.44f}};
+      for (auto &t : teeth) {   // left, top, right, bottom
+        uint16_t c = faceColorAt(p, (t[0] + t[2]) / 2, (t[1] + t[3]) / 2);
+        penTri(p, t[0], t[1], t[2], t[1], t[2], t[3], c);
+        penTri(p, t[0], t[1], t[2], t[3], t[0], t[3], c);
+      }
+      break;
+    }
+    case 17:   // Frosty: a snowflake
+      for (int i = 0; i < 6; i++) {
+        float a = i * HALF_TURN / 3 + HALF_TURN / 2, c = cosf(a), s = sinf(a);
+        float cx = 0, cy = 0.15f;
+        penLine(p, cx, cy, cx + 0.44f * c, cy + 0.44f * s, 0.05f, FACE_WHITE);
+        for (int side = -1; side <= 1; side += 2) {
+          float b = a + side * 0.8f;
+          float bx = cx + 0.26f * c, by = cy + 0.26f * s;
+          penLine(p, bx, by, bx + 0.13f * cosf(b), by + 0.13f * sinf(b), 0.04f, FACE_WHITE);
+        }
+      }
+      break;
+  }
+}
+
+// A heartface centred on (cx, cy), `size` pixels per heart unit, turned
+// anticlockwise by `tilt` and squashed by `squash` like drawHeart().
+// flash: 0-1, lit up; edgeOn: 0 = facing you, 1 = seen edge-on (half way
+// through flipping over to another face).
+void drawFace(int id, int cx, int cy, float size, float tilt, float squash, float flash, float edgeOn, unsigned long now) {
+  if (id < 0 || id >= FACE_COUNT) id = 0;
+  const HeartFace &f = FACES[id];
+  Pen p;
+  float sz = size * f.scale;
+  p.cx = cx;
+  p.cy = cy;
+  p.tilt = tilt;
+  p.c = cosf(tilt);
+  p.s = sinf(tilt);
+  p.wide = sz * (1 + squash) * fmaxf(1 - edgeOn, 0.03f);
+  p.tall = sz * (1 - squash);
+  p.mid = 0.12f + f.lift;
+  p.flash = fminf(fmaxf(flash, 0), 1);
+  p.face = &f;
+  p.now = now;
+  faceBehind(id, p);
+  faceBody(p);
+  if (f.shine) {
+    uint8_t white[3] = {255, 255, 255};
+    uint16_t under = faceColorAt(p, -0.55f, 0.67f);   // the heart's colour there, half way to white
+    uint8_t c[3] = {(uint8_t)((under >> 11) << 3), (uint8_t)(((under >> 5) & 0x3F) << 2), (uint8_t)((under & 0x1F) << 3)};
+    penEllipse(p, -0.55f, 0.67f, 0.17f, 0.1f, 0, id == 0 ? COL_SHINE : mixColor(c, white, 0.5f));
+  }
+  faceFront(id, p);
+}
+
+// Which face to show while a heart from someone else beats: theirs for a few
+// seconds, flipping over to it and back again. `since`: ms since it arrived.
+void arrivalFace(int mine, int theirs, unsigned long since, int &face, float &edgeOn) {
+  face = mine;
+  edgeOn = 0;
+  if (theirs == mine || since >= SENDER_FACE_MS + FACE_FLIP_MS) return;
+  float half = FACE_FLIP_MS / 2.0f;
+  float in = fabsf((float)since - half), out = fabsf((float)since - (SENDER_FACE_MS + half));
+  float nearest = fminf(in, out) / half;   // 0 at the moment the faces swap
+  edgeOn = nearest < 1 ? cosf(nearest * HALF_TURN / 2) : 0;
+  if (since >= half && since < SENDER_FACE_MS + half) face = theirs;
 }
 
 // A QR code in a white square (with the quiet margin scanners need), at most
@@ -604,7 +1116,7 @@ void drawInfo(const View &v) {
   int cx = SCREEN_W / 2 + v.ox;
   if (v.mode == MODE_UNSET) {
     drawCentered("Heart Link", cx, 40 + v.oy, 3, COL_TEXT);
-    drawHeart(cx, 150 + v.oy, 50, mixColor(FLASH_RGB, HEART_RGB, 0.6f + 0.4f * v.breath), v.tilt, v.squash);
+    drawFace(v.face, cx, 150 + v.oy, 50, v.tilt, v.squash, 0.4f - 0.4f * v.breath, 0, v.now);
     drawCentered("Not set up yet", cx, 240 + v.oy, 3, COL_ONLINE);
     drawCentered("Plug me into the server PC", cx, 290 + v.oy, 2, COL_DIMTEXT);
     drawCentered("and add me in the admin panel.", cx, 314 + v.oy, 2, COL_DIMTEXT);
@@ -613,7 +1125,7 @@ void drawInfo(const View &v) {
   }
   if (v.mode == MODE_ENROLL) {
     drawCentered(v.enrollHeading, cx, 70 + v.oy, 3, COL_TEXT);
-    drawHeart(cx, 190 + v.oy, 50, mixColor(FLASH_RGB, HEART_RGB, 0.6f + 0.4f * v.breath), v.tilt, v.squash);
+    drawFace(v.face, cx, 190 + v.oy, 50, v.tilt, v.squash, 0.4f - 0.4f * v.breath, 0, v.now);
     drawWrapped(v.enrollDetail, cx, 300 + v.oy, 2, COL_DIMTEXT, 28);
     return;
   }
@@ -767,15 +1279,10 @@ void drawView(const View &v) {
   float size = v.beating ? HEART_SIZE * (1 + BEAT_GROW * v.beat)
                          : HEART_SIZE * (0.9f + 0.03f * v.breath + BEAT_GROW * v.beat);
   int hx = HEART_X + v.ox, hy = HEART_Y + v.oy;
-  drawHeart(hx, hy, size, mixColor(HEART_RGB, FLASH_RGB, v.flash), v.tilt, v.squash);
-  // The shine on the upper left lobe, turned and squashed with the heart
-  float c = cosf(v.tilt), s = sinf(v.tilt);
-  float shineX = -0.55f * size * (1 + v.squash), shineY = 0.55f * size * (1 - v.squash);   // up is positive
-  fillTiltedEllipse(hx + c * shineX - s * shineY, hy - (s * shineX + c * shineY),
-                    size * 0.17f * (1 + v.squash), size * 0.10f * (1 - v.squash), v.tilt, COL_SHINE);
+  drawFace(v.face, hx, hy, size, v.tilt, v.squash, v.flash, v.edgeOn, v.now);
 
   drawRing(v.ringX, v.ringY, v.ring);
-  drawSparks(v.now, v.tilt);
+  drawSparks(v.now, v.tilt, faceOf(v.face).spark);
 
   switch (v.footer) {
     case FOOT_HINT:      drawCentered("Tap the heart to send", cx, 384 + v.oy, 2, COL_DIMTEXT); break;
@@ -822,9 +1329,13 @@ int previewQr(const char *text, uint8_t *modules) {
 // an invite code), 6 = joining with an invite code, but the code wasn't found,
 // 7 = can't reach the server, 8 = the chime was just muted with PWR,
 // 9 = device held sideways, heart still swinging round (squashed),
-// 10 = 3 unread hearts from two people in a group, 11 = 7 from four people.
+// 10 = 3 unread hearts from two people in a group, 11 = 7 from four people,
+// 12 = a heart arrived from Sam, showing Sam's heartface (Santa hat).
 // 100 and up: frames of a short film (50 per second) of someone turning the
 // device, for tools/preview/turn.sh.
+// 200 + n: heartface n, waiting (tools/preview/faces.sh shows them all).
+// 1000 and up: frames of a film (50 per second) of a heart arriving from Sam,
+// whose face (Santa hat) flips in and back to this device's own (Cutie).
 
 // The film: how far the device is turned (radians, anticlockwise) at t seconds
 float filmDeviceAngle(float t) {
@@ -846,7 +1357,14 @@ float filmDeviceAngle(float t) {
 void drawScene(float value, bool) {
   int demo = value;
   View v = {};
-  if (demo >= 100) {
+  unsigned long arrivedAgo = 0;   // the arrival film: ms since the heart arrived
+  if (demo >= 1000) {
+    arrivedAgo = (unsigned long)((value - 1000) * 20);
+    demo = 2;
+  } else if (demo >= 200) {
+    v.face = demo - 200;
+    demo = 0;
+  } else if (demo >= 100) {
     // Run the spring from the start of the film up to this frame; the sensor
     // is assumed to be perfect here
     float t = (value - 100) / 50;
@@ -860,6 +1378,9 @@ void drawScene(float value, bool) {
     v.tilt = spin.tilt;
     v.squash = spin.squash;
     demo = 0;
+  } else if (demo == 12) {
+    arrivedAgo = 1500;
+    demo = 2;
   } else if (demo == 9) {
     v.tilt = 1.2f;
     v.squash = 0.09f;
@@ -917,6 +1438,15 @@ void drawScene(float value, bool) {
   v.hasPower = true;
   v.battery = demo == 0 ? 76 : demo == 1 ? 42 : demo == 2 ? -1 : demo == 8 ? 100 : 12;
   v.charging = demo == 1;
+  if (arrivedAgo) {
+    const int MINE = 1, SAMS = 14;   // Cutie here, Santa hat on Sam's
+    v.now = 10000 + arrivedAgo;
+    float t = (arrivedAgo % 1000) / 1000.0f;   // like heartbeat() in the sketch: lub-dub, then a pause
+    v.beat = fmaxf(t < 0.14f ? sinf(t / 0.14f * HALF_TURN) : 0, t > 0.2f && t < 0.34f ? 0.6f * sinf((t - 0.2f) / 0.14f * HALF_TURN) : 0);
+    v.showText = (arrivedAgo / 500) % 2 == 0;
+    v.beating = true;
+    arrivalFace(MINE, SAMS, arrivedAgo, v.face, v.edgeOn);
+  }
   for (auto &s : sparks) s.alive = false;
   if (demo == 1) {
     for (int i = 0; i < 10; i++) {
@@ -972,6 +1502,8 @@ unsigned long sendStateMs = 0;     // when sendState last changed
 int sendExpected = 0;              // devices reachable when we sent it
 int sendAcked = 0;                 // devices that confirmed it
 char lastFromName[16] = "";        // who sent the latest heart we received
+uint8_t lastFromFace = 0;          // ... and their heartface
+uint8_t myFace = 0;                // this device's heartface (FACES), chosen on the setup page
 char inviteCode[16] = "";          // an invite code entered on the setup page, until used
 
 uint32_t nextCounter = 1, counterLimit = 0;
@@ -1072,6 +1604,8 @@ void loadConfig() {
   bool haveKey = prefs.getBytes("key", cfg.key, sizeof cfg.key) == sizeof cfg.key;
   String wifiJson = prefs.getString("wifi", "[]");
   copyText(inviteCode, sizeof inviteCode, prefs.getString("invite", "").c_str());
+  myFace = prefs.getUChar("face", 0);
+  if (myFace >= FACE_COUNT) myFace = 0;
   prefs.end();
 
   JsonDocument doc;
@@ -1277,6 +1811,7 @@ LinkMsg makeMsg(uint8_t kind, const uint8_t *to, uint16_t seq) {
   if (to) memcpy(m.to, to, 6);
   m.counter = takeCounter();
   m.seq = seq;
+  if (kind == MSG_HEART) m.face = myFace;
   copyText(m.name, sizeof m.name, cfg.name);
   uint8_t tag[32];
   computeTag(m, tag);
@@ -1862,6 +2397,7 @@ bool handleEvent(const Event &e, unsigned long now) {
     if ((int32_t)m.seq != p->lastHeartSeq) {
       p->lastHeartSeq = m.seq;
       copyText(lastFromName, sizeof lastFromName, p->name);
+      lastFromFace = m.face < FACE_COUNT ? m.face : 0;   // a face newer than this sketch: the classic
       unreadAdd(p->name);
       Serial.printf("Heart from %s, by %s\n", p->name, e.via == VIA_RADIO ? "radio" : "internet");
       return true;
@@ -2352,7 +2888,10 @@ const char PORTAL_STYLE[] =
   ".muted{color:#666;font-size:.9em}.note{background:#e8f6ec;padding:.6em .8em;border-radius:8px}"
   ".saved{display:flex;align-items:center;justify-content:space-between;gap:.5em;padding:.4em 0;border-bottom:1px solid #eee}"
   ".saved form{margin:0}.saved button{margin:0;padding:.4em .8em;background:#666}"
-  ".done{background:#1f7a3d}</style>";
+  ".done{background:#1f7a3d}"
+  ".faces{display:grid;grid-template-columns:repeat(auto-fill,minmax(6.6em,1fr));gap:.5em}"
+  ".faces button{margin:0;padding:.4em .2em;background:#000;color:#eee;border:3px solid #000;border-radius:12px;"
+  "font-size:.8em;display:flex;flex-direction:column;align-items:center;gap:.2em}.faces .on{border-color:#ff4d7a}</style>";
 
 void portalSendPage(const String &body) {
   portalUntil = millis() + PORTAL_OPEN_MS;   // someone's using it: keep it open
@@ -2360,8 +2899,19 @@ void portalSendPage(const String &body) {
             String("<!doctype html><title>Heart Link Wi-Fi</title>") + PORTAL_STYLE + body);
 }
 
+// The heartfaces to choose from: tapping one chooses it straight away
+String portalFaces() {
+  String html = "<h2 id=faces>Your heartface</h2><p class=muted>How your heart looks: here, and for a few seconds on "
+                "the others when you send them a heart. Tap one to choose it.</p><form method=post action=/face class=faces>";
+  for (int i = 0; i < FACE_COUNT; i++) {
+    html += "<button name=f value=" + String(i) + (i == myFace ? " class=on" : "") + "><img src='/face.bmp?f=" + String(i) +
+            "&amp;v=" + FW_VERSION + "' width=96 height=96 alt=''>" + htmlEscape(FACES[i].name) + "</button>";
+  }
+  return html + "</form>";
+}
+
 void portalHandleRoot() {
-  String body = "<h1>&#9829; Heart Link Wi-Fi setup</h1>";
+  String body = "<h1>&#9829; Heart Link setup</h1>";
   if (portalNote.length()) body += "<p class=note>" + portalNote + "</p>";
   portalNote = "";
   if (cfg.ok) {
@@ -2376,10 +2926,12 @@ void portalHandleRoot() {
     } else {
       body += "<p class=muted>No networks yet.</p>";
     }
+    body += portalFaces();
     body += "<h2>Add a network</h2><p class=muted>2.4 GHz networks only.</p>";
   } else {
-    body += "<p>Choose your home Wi-Fi network (2.4 GHz networks only), and type the invite code that came with "
-            "this Heart Link.</p>";
+    body += portalFaces();   // first, as choosing one reloads the page
+    body += "<h2>Wi-Fi</h2><p>Choose your home Wi-Fi network (2.4 GHz networks only), and type the invite code that "
+            "came with this Heart Link.</p>";
   }
   int found = WiFi.scanComplete();
   if (found > 0) {
@@ -2414,10 +2966,11 @@ void portalHandleRoot() {
   portalSendPage(body);
 }
 
-void portalBackToList(const String &note) {
+// Back to the page, at `where` on it ("/" or, say, "/#faces")
+void portalBackToList(const String &note, const char *where) {
   portalUntil = millis() + PORTAL_OPEN_MS;
   portalNote = note;
-  web->sendHeader("Location", "/", true);
+  web->sendHeader("Location", where, true);
   web->send(303, "text/plain", "");
 }
 
@@ -2454,13 +3007,69 @@ void portalHandleSave() {
   }
   // Set up already: back to the list, to add more networks, until Done
   rememberWifi(ssid.c_str(), pass.c_str());
-  portalBackToList("Saved <b>" + htmlEscape(ssid.c_str()) + "</b>. Add another network, or tap Done.");
+  portalBackToList("Saved <b>" + htmlEscape(ssid.c_str()) + "</b>. Add another network, or tap Done.", "/");
 }
 
 void portalHandleForget() {
   String ssid = web->arg("s");
   forgetWifi(ssid.c_str());
-  portalBackToList("Removed <b>" + htmlEscape(ssid.c_str()) + "</b>.");
+  portalBackToList("Removed <b>" + htmlEscape(ssid.c_str()) + "</b>.", "/");
+}
+
+void portalHandleFace() {
+  int id = web->arg("f").toInt();
+  myFace = id >= 0 && id < FACE_COUNT ? id : 0;
+  prefs.begin("heartlink", false);
+  prefs.putUChar("face", myFace);
+  prefs.end();
+  Serial.printf("Heartface: %s\n", FACES[myFace].name);
+  portalBackToList("Your heartface is now <b>" + htmlEscape(FACES[myFace].name) + "</b> &#9829;" +
+                   (cfg.ok && cfg.wifiCount ? " Tap Done when you've finished." : ""), "/#faces");
+}
+
+// A picture of a heartface for the page, drawn by the screen's own drawing
+// code, as a 24-bit BMP (which every browser shows). It's drawn in the top left
+// corner of the frame in memory; the next frame covers it up before anything
+// is copied to the screen.
+void portalHandleFaceImage() {
+  int id = web->arg("f").toInt();
+  if (id < 0 || id >= FACE_COUNT) id = 0;
+  const int SIDE = 96;
+  const uint32_t rowBytes = SIDE * 3, fileBytes = 54 + rowBytes * SIDE;
+  uint16_t *fb = gfx->getFramebuffer();
+  uint8_t *bmp = fb ? (uint8_t *)malloc(fileBytes) : nullptr;
+  if (!bmp) {
+    web->send(503, "text/plain", "");
+    return;
+  }
+  gfx->fillRect(0, 0, SIDE, SIDE, COL_BG);
+  drawFace(id, SIDE / 2, SIDE / 2 + 2, 27, 0, 0, 0, 0, 1000);
+  memset(bmp, 0, 54);
+  auto put32 = [&](int at, uint32_t v) { for (int i = 0; i < 4; i++) bmp[at + i] = v >> (8 * i); };
+  bmp[0] = 'B';
+  bmp[1] = 'M';
+  put32(2, fileBytes);
+  put32(10, 54);       // where the pixels start
+  put32(14, 40);       // the header's size
+  put32(18, SIDE);     // width
+  put32(22, SIDE);     // height (rows from the bottom up)
+  bmp[26] = 1;         // one plane
+  bmp[28] = 24;        // bits per pixel
+  put32(34, rowBytes * SIDE);
+  for (int y = 0; y < SIDE; y++) {
+    uint8_t *row = bmp + 54 + (SIDE - 1 - y) * rowBytes;
+    for (int x = 0; x < SIDE; x++) {
+      uint16_t c = fb[y * SCREEN_W + x];
+      row[3 * x] = (c & 0x1F) << 3;              // blue
+      row[3 * x + 1] = ((c >> 5) & 0x3F) << 2;   // green
+      row[3 * x + 2] = (c >> 11) << 3;           // red
+    }
+  }
+  web->sendHeader("Cache-Control", "max-age=86400");
+  web->setContentLength(fileBytes);
+  web->send(200, "image/bmp", "");
+  web->sendContent((const char *)bmp, fileBytes);
+  free(bmp);
 }
 
 void portalHandleDone() {
@@ -2494,6 +3103,8 @@ void portalStart(unsigned long now) {
   web->on("/save", HTTP_POST, portalHandleSave);
   web->on("/forget", HTTP_POST, portalHandleForget);
   web->on("/done", HTTP_POST, portalHandleDone);
+  web->on("/face", HTTP_POST, portalHandleFace);
+  web->on("/face.bmp", HTTP_GET, portalHandleFaceImage);
   web->onNotFound(portalRedirect);
   web->begin();
   Serial.printf("Wi-Fi setup: join %s (password %s), then open http://192.168.4.1\n", apName, apPass);
@@ -3275,6 +3886,9 @@ void loop() {
   v.oy = (int)((minute / 5) % 5) - 2;
   v.tilt = spin.tilt;
   v.squash = spin.squash;
+  // Our own heartface, or for a few seconds after a heart arrives, the sender's
+  v.face = myFace;
+  if (everBeat) arrivalFace(myFace, lastFromFace, now - beatStart, v.face, v.edgeOn);
 
   drawView(v);
   gfx->flush();

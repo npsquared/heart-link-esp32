@@ -75,6 +75,10 @@ port before each upload. You don't need any of the libraries from Waveshare's re
   **Delivered**, **All 3 got it**, **2 of 3 got it**, or **Not delivered**.
 - **When a heart arrives:** the heart beats for 6 seconds, the message blinks with **from <name>** under it, and
   the speaker plays a little music-box chime (C-E-G, even with the screen off).
+- **Heartfaces:** pick how your heart looks on the setup page (hold **BOOT** 5 s): the classic red heart, or one
+  of 17 others, from Cutie, Lovestruck and Too cool to Starry night, Love bug, Angel, Santa hat and Pumpkin. Your
+  face shows on your device, and when you send a heart, the others' hearts flip over to your face for 4 seconds,
+  then back to their own. Older devices (and the stick) show the classic heart and send it.
 - **Mute (AMOLED):** press **PWR**, the other side button, briefly to mute or unmute the chime. The screen says
   **Sound off** or **Sound on**, and while muted the top bar shows a crossed-out speaker next to the battery. The
   device remembers it after a restart. Hearts still arrive and beat, just silently. On a dark screen the first press
@@ -211,8 +215,13 @@ It renders the code between the `==== SCENE START` and `==== SCENE END` markers 
 `drawScene(float value, bool showText)` function there. `PREVIEW` is defined while previewing, and the sketch uses
 each frame's `value` to pick a screen: `0` waiting, `1` just sent, `2` a heart arriving, `3` searching, `4` not set
 up yet, `5` Wi-Fi setup with its QR code, `6` an invite code not found, `7` can't reach the server, `8` the chime
-just muted, `9` the device held sideways with the heart still swinging round. Needs `g++`, `curl` and Python with
+just muted, `9` the device held sideways with the heart still swinging round, `12` a heart arriving with the
+sender's heartface, and `200` + n heartface n. Needs `g++`, `curl` and Python with
 Pillow (`pip install pillow`).
+
+`tools/preview/faces.sh heart_link_amoled/heart_link_amoled.ino` renders `faces.png`, every heartface side by side,
+and `tools/preview/arrive.sh heart_link_amoled/heart_link_amoled.ino` renders `arrive.gif`: a heart arriving, the
+heart flipping over to the sender's face and back.
 
 `tools/preview/turn.sh heart_link_amoled/heart_link_amoled.ino` renders `turn.gif`: a short film of someone
 turning the device while the heart swings round to stay upright. Use it to try out the `SPIN_` and `JELLY_`
