@@ -613,8 +613,6 @@ function wifiRow(ssid = '', pass = '') {
   const row = h('div', { class: 'wifi-row' },
     h('input', { placeholder: 'Network name', value: ssid, maxlength: 32, 'aria-label': 'Wi-Fi network name' }),
     h('input', { placeholder: 'Password', value: pass, maxlength: 63, 'aria-label': 'Wi-Fi password' }),
-    h('label', { class: 'hotspot', title: 'A phone hotspot: the device only uses it when none of its other networks is around' },
-      h('input', { type: 'checkbox' }), 'Hotspot'),
     h('button', { type: 'button', class: 'ghost small', onclick: () => row.remove() }, 'Remove'));
   return row;
 }
@@ -692,7 +690,7 @@ async function wizardSetup() {
   const name = $('#devName').value.trim();
   if (!/^[ -~]{1,15}$/.test(name)) return toast('Use 1-15 plain letters, digits or punctuation for the name', true);
   const wifi = [...$('#wifiRows').children]
-    .map((r) => ({ s: r.children[0].value.trim(), p: r.children[1].value, ...(r.querySelector('.hotspot input').checked && { b: true }) }))
+    .map((r) => ({ s: r.children[0].value.trim(), p: r.children[1].value }))
     .filter((n) => n.s);
   const g = w.group;
   const dev = w.device;
