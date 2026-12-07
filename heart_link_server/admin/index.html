@@ -133,6 +133,27 @@
     </div>
   </dialog>
 
+  <!-- Firmware update, pushed through the server -->
+  <dialog id="updateDialog">
+    <form method="dialog" id="updateForm">
+      <h2>Update firmware in <span id="updateGroupName"></span></h2>
+      <p class="hint">Sends new firmware to this group's devices through your server, wherever they are. In the
+        Arduino IDE, raise <span class="mono">FW_VERSION_TEXT</span> in the sketch, then choose Sketch &rarr; Export
+        Compiled Binary, and pick <span class="mono">heart_link_amoled.ino.bin</span> from the sketch's
+        <span class="mono">build</span> folder. Devices that are off update when they next connect. If the new
+        version can't reach the server within 10 minutes, a device goes back to the one it had.</p>
+      <label>Firmware file (.bin)
+        <input type="file" id="updateFile" accept=".bin">
+      </label>
+      <div id="updateInfo"></div>
+      <ul id="updateDevices" class="update-devices"></ul>
+      <div class="actions">
+        <button type="button" class="ghost" data-close>Cancel</button>
+        <button class="primary" id="updatePush" disabled>Send update</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- Confirm -->
   <dialog id="confirmDialog">
     <form method="dialog">

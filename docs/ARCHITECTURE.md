@@ -9,7 +9,7 @@ the admin panel, security, and how it behaves when parts fail.
 | | |
 |---|---|
 | **Devices** | Waveshare ESP32-S3-Touch-AMOLED-1.8 ("AMOLED"). The protocol isn't tied to the board: an older sketch for the ESP32-S3-LCD-1.47 ("stick") speaks it too, and lives in [Esp32Display](https://github.com/npsquared/Esp32Display) |
-| **Firmware** | [`heart_link_amoled/`](../heart_link_amoled/heart_link_amoled.ino) (Arduino, arduino-esp32 3.x / ESP-IDF 5.x), version 2 |
+| **Firmware** | [`heart_link_amoled/`](../heart_link_amoled/heart_link_amoled.ino) (Arduino, arduino-esp32 3.x / ESP-IDF 5.x), protocol version 2; updated over USB or [over the internet](#77-firmware-updates-over-the-internet) |
 | **Server** | Mosquitto 2.x on a home Windows PC with the dynamic-security plugin, set up by [`heart_link_server/`](../heart_link_server/README.md) |
 | **Admin panel** | A browser page on the server PC ([`heart_link_server/admin/`](../heart_link_server/admin/)), served by `admin-panel.ps1` |
 | **Transports** | ESP-NOW (direct radio, long-range mode) **and** MQTT over TLS (internet), used at the same time |
@@ -353,6 +353,8 @@ ahead of use.
 |---|---|---|---|
 | `heartlink/v2/<gid>/<device>/msg` | `LinkMsg` (50 bytes) | QoS 1 | the device `<device>` (`admin` for test hearts) |
 | `heartlink/v2/<gid>/<device>/status` | `{"online":true,"name":…,"board":…,"fw":…,"id":…}` | QoS 1, **retained** | the device on connect and every 30 s; the broker, as the last will (`"online":false`) |
+| `heartlink/v2/<gid>/admin/update/<board>` | `{"v":1,"id":…,"version":…,"board":…,"size":…,"sha256":…}`: a firmware update offer | QoS 1, **retained** | the admin panel |
+| `heartlink/v2/<gid>/admin/firmware/<board>` | the firmware file (`.ino.bin`, up to 3 MB) | QoS 1, **retained** | the admin panel |
 | `heartlink/enroll/<enroll id>` | `{"v":1,"iv":…,"ct":…}`: AES-256-GCM settings (base64) | QoS 1, **retained** | the admin panel, for an invite; cleared once used or cancelled |
 
 `<device>` is the device's login. Each device subscribes to `heartlink/v2/<gid>/+/msg` and `…/+/status`. Its
@@ -427,6 +429,43 @@ stateDiagram-v2
 and joins another, with no restart. Arduino's built-in auto-reconnect is **off**: it only retries the network that
 disappeared and keeps the driver too busy to scan, so a device couldn't move from home Wi-Fi to a hotspot without a
 restart. While the setup page is open, the Wi-Fi task pauses.
+
+### 7.7 Firmware updates over the internet
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor A as You (admin)
+  participant P as Admin panel
+  participant M as Mosquitto
+  participant D as Device (2.4.0 or later)
+
+  A->>P: Update firmware: pick heart_link_amoled.ino.bin
+  P->>P: check it's an ESP32-S3 app, read board + version from its HLFW marker, SHA-256
+  P->>M: retained .../admin/firmware/amoled (the file)
+  P->>M: retained .../admin/update/amoled (offer: id, version, size, sha256)
+  M-->>D: the offer (on connect, or straight away)
+  Note over D: a version it isn't running, not an offer that failed before
+  D->>M: subscribe .../admin/firmware/amoled
+  M-->>D: the file, in 4 KB pieces
+  Note over D: each piece straight to the spare app partition<br/>checks size, SHA-256, its own HLFW marker, image validity
+  D->>D: note the trial in flash, switch partitions, restart
+  D->>M: connects: the new version is kept ("Updated from …" in its status)
+```
+
+- **Who can push.** Only the admin account may publish under `heartlink/v2/<gid>/admin/`; a device's role only lets
+  it publish under its own login. The device reaches the broker over TLS and trusts only your CA, and it checks
+  the file against the SHA-256 in the offer, so neither can be swapped on the way.
+- **Rollback.** Before restarting, the device stores the offer id, both versions and the old partition (`otatry`).
+  The new version must reach the broker within 10 minutes and start at most 3 times without doing so; otherwise it
+  switches back to the old partition. The old version then records the offer as bad (`otabad`) and won't take it
+  again, so pushing the same file again (a new offer id) tries once more. The Arduino core's own rollback check
+  is deferred (`verifyRollbackLater`) so the boot loader, where it supports rollback, agrees.
+- **Progress** goes in the device's status as `"update"`, e.g. `Downloading 2.4.1: 40%`, which the panel shows.
+- **Settings survive**: they're in the `nvs` partition, which neither an update nor a USB upload with the same
+  partition scheme touches.
+- An offer is per group and per board, so a new version can be tried on one group first. Offering an older
+  version than a device runs is allowed (it's how to go back on purpose), and the panel marks it.
 
 ## 8. Server and admin panel (Windows)
 
@@ -503,6 +542,7 @@ flowchart LR
 |---|---|
 | Another group reading or sending hearts | Broker role per group: subscribe `heartlink/v2/<gid>/#`, publish `heartlink/v2/<gid>/%u/#` only. Every message is also signed with the group's key and checked by every receiver. Tested: a device's posts into another group, or as another device, are dropped |
 | Spoofed or replayed radio hearts nearby | HMAC-SHA256 tag (truncated to 64 bits) with the group key, and a per-sender counter with a 64-message replay window |
+| Someone pushing their own firmware | Only the admin account may publish update offers and files; devices accept them only over TLS from a server with your CA, check the SHA-256 from the offer and their own board marker, and go back to the old version if the new one can't reach the server. Anyone with the admin password (or `ca.key`) could push firmware, so keep the server PC secure |
 | A stolen or lost device | Remove it in the panel: its login is deleted and it's disconnected. It still holds the group key, so within radio range it could still sign hearts for that group; for full revocation, make a new group (new key) and add the remaining devices |
 | Eavesdropping on the internet route | TLS 1.2+ on port 8883 only |
 | A fake server | Devices trust only the private CA. The common-name check is skipped on purpose (a home device may use the PC's local address), which is safe only while `ca.key` stays private |
