@@ -42,6 +42,7 @@
 #include "qrcodegen.h"      // the Wi-Fi QR code (in this folder; Project Nayuki, MIT licence)
 #include <ESP_I2S.h>    // comes with the ESP32 boards package
 #include "es8311.h"     // the audio chip's driver, from Espressif (in this folder)
+#include "smooth_fonts.h"   // smooth letters for the screen (in this folder; made by tools/fonts/make_fonts.py)
 
 // ---- SETTINGS ---- (the message that blinks is MESSAGE, at the start of the drawing code)
 const char    *BOARD = "amoled";
@@ -200,8 +201,10 @@ enum ServerProblem : uint8_t { PROBLEM_NONE, PROBLEM_NAME, PROBLEM_NO_ANSWER, PR
 // The background is black: on an AMOLED, black pixels are switched off, so
 // they look deep black and use almost no power.
 
+#include "smooth_fonts.h"   // smooth letters (made by tools/fonts/make_fonts.py)
+
 // ---- SETTING: the message ----
-const char *MESSAGE = "XoXo \x03";   // blinks while a heart beats (\x03 is a heart; 15 characters fit)
+const char *MESSAGE = "XoXo \x03";   // blinks while a heart beats (\x03 is a heart; about 14 characters fit)
 
 const uint16_t COL_BG      = RGB565(0, 0, 0);
 const uint16_t COL_TEXT    = RGB565(255, 220, 0);   // yellow
@@ -341,14 +344,79 @@ uint16_t sparkShade(float f) {
   return RGB565((int)(255 * f), (int)(120 * f), (int)(160 * f));
 }
 
+// ---- Smooth text ----
+// Letters with soft edges that fade into what's behind them, from
+// smooth_fonts.h. Text size 2 is the small font (hints, the top bar), 3 the
+// medium one (headings), 4 the large one (the message).
+const SmoothFont &fontOfSize(int size) {
+  return size >= 4 ? FONT_LARGE : size == 3 ? FONT_MEDIUM : FONT_SMALL;
+}
+
+const SmoothGlyph *glyphOf(const SmoothFont &f, char c) {
+  unsigned char ch = c;
+  if (ch == 3) return &f.glyphs[95];                      // the heart
+  if (ch < 32 || ch > 126) ch = '?';
+  return &f.glyphs[ch - 32];
+}
+
+// How wide text is, in pixels
+int textWidth(const char *text, int size) {
+  const SmoothFont &f = fontOfSize(size);
+  int w = 0;
+  for (; *text; text++) w += glyphOf(f, *text)->advance;
+  return w;
+}
+
+// How far one line is below the last
+int lineHeight(int size) {
+  return fontOfSize(size).lineHeight;
+}
+
+// Writes text with its left edge at x and the top of its capital letters at y
+void drawText(const char *text, int x, int y, int size, uint16_t color) {
+  const SmoothFont &f = fontOfSize(size);
+  uint16_t *fb = gfx->getFramebuffer();
+  if (!fb) return;
+  int cr = color >> 11, cg = (color >> 5) & 0x3F, cb = color & 0x1F;
+  int baseline = y + f.capHeight;
+  for (; *text; text++) {
+    const SmoothGlyph *g = glyphOf(f, *text);
+    const uint8_t *bits = f.bitmap + g->offset;
+    int rowBytes = (g->w + 1) / 2;
+    for (int row = 0; row < g->h; row++) {
+      int py = baseline + g->y + row;
+      if (py < 0 || py >= SCREEN_H) continue;
+      for (int col = 0; col < g->w; col++) {
+        int px = x + g->x + col;
+        if (px < 0 || px >= SCREEN_W) continue;
+        uint8_t b = bits[row * rowBytes + col / 2];
+        int a = col & 1 ? b & 0x0F : b >> 4;     // 0 = clear .. 15 = solid
+        if (!a) continue;
+        uint16_t &p = fb[py * SCREEN_W + px];
+        if (a == 15) { p = color; continue; }
+        int r = p >> 11, gr = (p >> 5) & 0x3F, bl = p & 0x1F;   // blend with what's there
+        r += (cr - r) * a / 15;
+        gr += (cg - gr) * a / 15;
+        bl += (cb - bl) * a / 15;
+        p = (r << 11) | (gr << 5) | bl;
+      }
+    }
+    x += g->advance;
+  }
+}
+
 void drawCentered(const char *text, int x, int y, int size, uint16_t color) {
-  gfx->setTextSize(size);
-  gfx->setTextColor(color);
-  int16_t bx, by;
-  uint16_t bw, bh;
-  gfx->getTextBounds(text, 0, 0, &bx, &by, &bw, &bh);
-  gfx->setCursor(x - bw / 2, y);
-  gfx->print(text);
+  drawText(text, x - textWidth(text, size) / 2, y, size, color);
+}
+
+// Copies text into out, cut short with ".." if it's wider than maxWidth pixels
+void fitText(const char *text, char *out, size_t outSize, int maxWidth, int size) {
+  snprintf(out, outSize, "%s", text);
+  if (textWidth(out, size) <= maxWidth) return;
+  for (size_t len = strlen(out); len > 0; len--) {
+    snprintf(out, outSize, "%.*s..", (int)len - 1, text);
+    if (textWidth(out, size) <= maxWidth) return;
+  }
 }
 
 // Every point (x, y) where (x² + y² - 1)³ - x²·y³ <= 0 is inside a heart.
@@ -472,7 +540,7 @@ int drawWrapped(const char *text, int cx, int y, int size, uint16_t color, int m
     memcpy(line, text, take);
     line[take] = 0;
     drawCentered(line, cx, y, size, color);
-    y += 12 * size;
+    y += lineHeight(size);
     text += take;
     while (*text == ' ') text++;
     if (*text == '\n') text++;
@@ -526,37 +594,20 @@ void drawMutedIcon(int x, int y) {
   }
 }
 
-void drawTopBar(const View &v) {
-  int y = TOPBAR_Y + v.oy;
-  int x = TOPBAR_MARGIN + v.ox;
-  for (int i = 0; i < 4; i++) {   // four bars, lit up to the signal strength
-    int h = 4 + i * 4;
-    gfx->fillRect(x + i * 6, y + 16 - h, 4, h, v.wifiName && i < v.wifiBars ? COL_ONLINE : COL_FAINT);
-  }
-  gfx->setTextSize(2);
-  gfx->setCursor(x + 32, y + 1);
-  if (v.wifiName) {
-    char name[16];
-    if (strlen(v.wifiName) > 13) snprintf(name, sizeof name, "%.11s..", v.wifiName);
-    else snprintf(name, sizeof name, "%s", v.wifiName);
-    gfx->setTextColor(COL_PLAIN);
-    gfx->print(name);
-  } else {
-    gfx->setTextColor(COL_DIMTEXT);
-    gfx->print("No Wi-Fi");
-  }
-
-  int right = SCREEN_W - TOPBAR_MARGIN + v.ox;
+// The right side of the top bar: the battery (or "USB") and the muted
+// speaker. Returns where its left end is.
+int drawTopBarRight(const View &v, int right, int y) {
   if (!v.hasPower) {
-    if (v.muted) drawMutedIcon(right - 20, y);
-    return;
+    if (!v.muted) return right;
+    drawMutedIcon(right - 20, y);
+    return right - 20;
   }
   if (v.battery < 0) {   // no battery: running from USB
-    gfx->setTextColor(COL_DIMTEXT);
-    gfx->setCursor(right - 3 * 12, y + 1);
-    gfx->print("USB");
-    if (v.muted) drawMutedIcon(right - 3 * 12 - 28, y);
-    return;
+    int w = textWidth("USB", 2);
+    drawText("USB", right - w, y + 1, 2, COL_DIMTEXT);
+    if (!v.muted) return right - w;
+    drawMutedIcon(right - w - 28, y);
+    return right - w - 28;
   }
   // The battery: an outline with a nub, filled to its level
   int pctValue = v.battery > 100 ? 100 : v.battery;
@@ -573,10 +624,28 @@ void drawTopBar(const View &v) {
   }
   char pct[6];
   snprintf(pct, sizeof pct, "%d%%", pctValue);
-  gfx->setTextColor(v.battery <= 20 && !v.charging ? COL_BAD : COL_PLAIN);
-  gfx->setCursor(bx - 6 - (int)strlen(pct) * 12, y + 1);
-  gfx->print(pct);
-  if (v.muted) drawMutedIcon(bx - 6 - (int)strlen(pct) * 12 - 28, y);
+  int pctX = bx - 6 - textWidth(pct, 2);
+  drawText(pct, pctX, y + 1, 2, v.battery <= 20 && !v.charging ? COL_BAD : COL_PLAIN);
+  if (!v.muted) return pctX;
+  drawMutedIcon(pctX - 28, y);
+  return pctX - 28;
+}
+
+void drawTopBar(const View &v) {
+  int y = TOPBAR_Y + v.oy;
+  int x = TOPBAR_MARGIN + v.ox;
+  int rightEnd = drawTopBarRight(v, SCREEN_W - TOPBAR_MARGIN + v.ox, y);
+  for (int i = 0; i < 4; i++) {   // four bars, lit up to the signal strength
+    int h = 4 + i * 4;
+    gfx->fillRect(x + i * 6, y + 16 - h, 4, h, v.wifiName && i < v.wifiBars ? COL_ONLINE : COL_FAINT);
+  }
+  if (v.wifiName) {   // the network's name, shortened to fit before the right side
+    char name[36];
+    fitText(v.wifiName, name, sizeof name, rightEnd - 14 - (x + 32), 2);
+    drawText(name, x + 32, y + 1, 2, COL_PLAIN);
+  } else {
+    drawText("No Wi-Fi", x + 32, y + 1, 2, COL_DIMTEXT);
+  }
 }
 
 void drawView(const View &v) {
@@ -602,15 +671,9 @@ void drawView(const View &v) {
     snprintf(status, sizeof status, "%d of %d %s", v.link == LINK_NEARBY ? v.nearby : v.reachable, v.others, how);
   }
   uint16_t statusColor = v.link == LINK_NEARBY ? COL_GOOD : v.link == LINK_ONLINE ? COL_ONLINE : COL_DIMTEXT;
-  gfx->setTextSize(2);
-  int16_t bx, by;
-  uint16_t bw, bh;
-  gfx->getTextBounds(status, 0, 0, &bx, &by, &bw, &bh);
-  int sx = cx - (bw + 18) / 2;
+  int sx = cx - (textWidth(status, 2) + 16) / 2;
   gfx->fillCircle(sx + 5, 45 + v.oy, 5, statusColor);
-  gfx->setCursor(sx + 18, 38 + v.oy);
-  gfx->setTextColor(statusColor);
-  gfx->print(status);
+  drawText(status, sx + 16, 38 + v.oy, 2, statusColor);
 
   if (v.beating && v.showText) drawCentered(MESSAGE, cx, 64 + v.oy, 4, COL_TEXT);
   if (v.beating && v.fromName && v.fromName[0]) {
@@ -659,7 +722,7 @@ void drawView(const View &v) {
 
   if (v.sent > 0 || v.received > 0) {
     char counts[40];
-    snprintf(counts, sizeof counts, "sent %d   got %d", v.sent, v.received);
+    snprintf(counts, sizeof counts, "sent %d      got %d", v.sent, v.received);
     drawCentered(counts, cx, 414 + v.oy, 2, COL_DIMTEXT);
   }
 }

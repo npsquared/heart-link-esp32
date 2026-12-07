@@ -111,6 +111,7 @@ struct FakeGFX {
       if (a >= s && a <= e) px(x0 + i, y0 + j, c);
     }
   }
+  uint16_t *getFramebuffer() { return fb; }   // like Arduino_Canvas: the frame in memory
   void setTextSize(int s) { ts = s; }
   void setTextColor(uint16_t c) { tc = c; }
   void setCursor(int x, int y) { cx = x; cy = y; }
