@@ -221,8 +221,53 @@ const float HEART_SIZE = 95;      // pixels per maths unit
 const float BEAT_GROW  = 0.18;    // grows up to 18% bigger on a beat
 const float TAP_AREA   = 1.25;    // taps count on the heart or close around it: a heart 25% bigger
 
+// ---- SETTINGS: keeping the heart upright ----
+// The heart turns on the screen to stay upright however the device is held
+// (the motion sensor says which way is up). A spring pulls it round: it
+// swings quickly, overshoots a little and wobbles into place, squashing like
+// jelly as it goes.
+const float SPIN_FREQ    = 14;     // how snappy the spring is: higher = quicker, with less wobble time
+const float SPIN_DAMP    = 0.45;   // 1 = no overshoot; lower = more wobble
+const float SPIN_FOLLOW  = 0.7;    // 0-1: how closely the heart keeps up during a turn (1 = no lag, but no wobble either)
+const float JELLY_AMOUNT = 0.025;  // how much the heart squashes for each rad/s it swings behind or past
+const float JELLY_MAX    = 0.12;   // at most 12% wider and shorter
+const float JELLY_FREQ   = 26;     // how fast the jelly jiggles
+const float JELLY_DAMP   = 0.25;   // lower = jiggles for longer
+
 const unsigned long SPARK_LIFE_MS = 1400;   // how long a floating heart lasts
 const int MAX_SPARKS = 24;
+
+// How the heart is turned right now (all angles in radians, anticlockwise)
+struct Spin {
+  float tilt;          // how far the heart is turned on the screen
+  float speed;         // how fast it's turning, per second
+  float squash;        // 0 = normal; 0.1 = 10% wider and shorter
+  float squashSpeed;
+};
+
+const float HALF_TURN = 3.14159265f;
+
+// An angle brought into -half turn .. +half turn, so the heart always takes
+// the short way round
+float wrapAngle(float a) {
+  while (a > HALF_TURN) a -= 2 * HALF_TURN;
+  while (a < -HALF_TURN) a += 2 * HALF_TURN;
+  return a;
+}
+
+// Moves the spring on by dt seconds, pulling the heart towards `target`,
+// which is itself turning at `targetSpeed`
+void spinStep(Spin &s, float target, float targetSpeed, float dt) {
+  float stiff = SPIN_FREQ * SPIN_FREQ, damp = 2 * SPIN_DAMP * SPIN_FREQ;
+  s.speed += (stiff * wrapAngle(target - s.tilt) + damp * (targetSpeed * SPIN_FOLLOW - s.speed)) * dt;
+  s.tilt = wrapAngle(s.tilt + s.speed * dt);
+  // Jelly: squashes while the heart swings behind or past where it should be,
+  // and jiggles back on a spring of its own
+  float want = fminf(JELLY_AMOUNT * fabsf(s.speed - targetSpeed), JELLY_MAX);
+  float jStiff = JELLY_FREQ * JELLY_FREQ, jDamp = 2 * JELLY_DAMP * JELLY_FREQ;
+  s.squashSpeed += (jStiff * (want - s.squash) - jDamp * s.squashSpeed) * dt;
+  s.squash += s.squashSpeed * dt;
+}
 
 // The little hearts that float up from where you tapped
 struct Spark {
@@ -257,6 +302,8 @@ struct View {
   int   sent, received;
   Footer footer;
   int   ox, oy;      // shifts everything a few pixels now and then (see loop())
+  float tilt;        // the heart is turned this far to stay upright (radians, anticlockwise)
+  float squash;      // ... and squashed this much while it swings
   float flash;       // 0-1: the heart lights up for a moment after you send
   float ring;        // 0-1: how far the ring around your finger has spread, or -1 for no ring
   int   ringX, ringY;
@@ -309,21 +356,30 @@ bool insideHeart(float x, float y) {
   return a * a * a - x * x * y * y * y <= 0;
 }
 
-// Is (x, y) on the heart, or close around it? Taps near the edges of the
-// screen, where fingers rest when you hold the device, don't count.
-bool onHeart(int x, int y) {
+// Is (x, y) on the heart (turned by `tilt`), or close around it? Taps near the
+// edges of the screen, where fingers rest when you hold the device, don't count.
+bool onHeart(int x, int y, float tilt) {
   float size = HEART_SIZE * TAP_AREA;
-  return insideHeart((x - HEART_X) / size, -(y - HEART_Y - HEART_SIZE * 0.12f) / size);
+  float dx = x - HEART_X, dy = HEART_Y - y;   // up is positive
+  float c = cosf(tilt), s = sinf(tilt);
+  return insideHeart((c * dx + s * dy) / size, (c * dy - s * dx) / size + 0.12f);
 }
 
-void drawHeart(int cx, int cy, float size, uint16_t color) {
-  int reach = size * 1.3f;
-  cy += size * 0.12f;   // the maths heart sits a bit high; nudge it to look centred
+// A heart centred on (cx, cy), turned anticlockwise by `tilt` (radians) and
+// squashed by `squash` (0.1 = 10% wider and shorter)
+void drawHeart(int cx, int cy, float size, uint16_t color, float tilt = 0, float squash = 0) {
+  int reach = size * 1.35f * (1 + fabsf(squash));   // covers the heart at any angle
+  float c = cosf(tilt), s = sinf(tilt);
+  float wide = size * (1 + squash), tall = size * (1 - squash);
+  // Each pixel is turned back by `tilt` to see where it lands on an upright
+  // heart. The maths heart sits a bit high (its middle is at y = 0.12), so
+  // that's added to centre it.
   for (int py = cy - reach; py <= cy + reach; py++) {
-    float y = -(py - cy) / size;
+    float dy = cy - py;   // up is positive
     int runStart = -1;
     for (int px = cx - reach; px <= cx + reach + 1; px++) {
-      float x = (px - cx) / size;
+      float dx = px - cx;
+      float x = (c * dx + s * dy) / wide, y = (c * dy - s * dx) / tall + 0.12f;
       bool inside = px <= cx + reach && insideHeart(x, y);
       if (inside && runStart < 0) runStart = px;
       if (!inside && runStart >= 0) {
@@ -343,14 +399,38 @@ void drawRing(int x, int y, float age) {
   for (int i = 0; i < 3; i++) gfx->drawCircle(x, y, r - i, color);   // 3 pixels thick
 }
 
-void drawSparks(unsigned long now) {
+// A filled ellipse turned anticlockwise by `tilt` (the heart's shine)
+void fillTiltedEllipse(int cx, int cy, float rx, float ry, float tilt, uint16_t color) {
+  int reach = max(rx, ry) + 1;
+  float c = cosf(tilt), s = sinf(tilt);
+  for (int py = cy - reach; py <= cy + reach; py++) {
+    float dy = cy - py;
+    int runStart = -1;
+    for (int px = cx - reach; px <= cx + reach + 1; px++) {
+      float dx = px - cx;
+      float x = (c * dx + s * dy) / rx, y = (c * dy - s * dx) / ry;
+      bool inside = px <= cx + reach && x * x + y * y <= 1;
+      if (inside && runStart < 0) runStart = px;
+      if (!inside && runStart >= 0) {
+        gfx->drawFastHLine(runStart, py, px - runStart, color);
+        runStart = -1;
+      }
+    }
+  }
+}
+
+// The floating hearts drift "up" the way the big heart points
+void drawSparks(unsigned long now, float tilt) {
+  float c = cosf(tilt), sn = sinf(tilt);
   for (auto &s : sparks) {
     if (!s.alive || now - s.born >= SPARK_LIFE_MS) continue;
     float t = (now - s.born) / 1000.0f;            // seconds since it appeared
     float age = t * 1000.0f / SPARK_LIFE_MS;       // 0 -> 1 over its life
-    float x = s.x + s.vx * t;
-    float y = s.y + s.vy * t - 60 * t * t;         // speeds up as it floats away
-    drawHeart(x, y, 11 * (1 - 0.5f * age), sparkShade(1 - age));
+    float right = s.vx * t;
+    float up = -(s.vy * t - 60 * t * t);           // speeds up as it floats away
+    float x = s.x + c * right - sn * up;
+    float y = s.y - (sn * right + c * up);
+    drawHeart(x, y, 11 * (1 - 0.5f * age), sparkShade(1 - age), tilt);
   }
 }
 
@@ -404,7 +484,7 @@ void drawInfo(const View &v) {
   int cx = SCREEN_W / 2 + v.ox;
   if (v.mode == MODE_UNSET) {
     drawCentered("Heart Link", cx, 40 + v.oy, 3, COL_TEXT);
-    drawHeart(cx, 150 + v.oy, 50, mixColor(FLASH_RGB, HEART_RGB, 0.6f + 0.4f * v.breath));
+    drawHeart(cx, 150 + v.oy, 50, mixColor(FLASH_RGB, HEART_RGB, 0.6f + 0.4f * v.breath), v.tilt, v.squash);
     drawCentered("Not set up yet", cx, 240 + v.oy, 3, COL_ONLINE);
     drawCentered("Plug me into the server PC", cx, 290 + v.oy, 2, COL_DIMTEXT);
     drawCentered("and add me in the admin panel.", cx, 314 + v.oy, 2, COL_DIMTEXT);
@@ -413,7 +493,7 @@ void drawInfo(const View &v) {
   }
   if (v.mode == MODE_ENROLL) {
     drawCentered(v.enrollHeading, cx, 70 + v.oy, 3, COL_TEXT);
-    drawHeart(cx, 190 + v.oy, 50, mixColor(FLASH_RGB, HEART_RGB, 0.6f + 0.4f * v.breath));
+    drawHeart(cx, 190 + v.oy, 50, mixColor(FLASH_RGB, HEART_RGB, 0.6f + 0.4f * v.breath), v.tilt, v.squash);
     drawWrapped(v.enrollDetail, cx, 300 + v.oy, 2, COL_DIMTEXT, 28);
     return;
   }
@@ -541,11 +621,15 @@ void drawView(const View &v) {
   float size = v.beating ? HEART_SIZE * (1 + BEAT_GROW * v.beat)
                          : HEART_SIZE * (0.9f + 0.03f * v.breath + BEAT_GROW * v.beat);
   int hx = HEART_X + v.ox, hy = HEART_Y + v.oy;
-  drawHeart(hx, hy, size, mixColor(HEART_RGB, FLASH_RGB, v.flash));
-  gfx->fillEllipse(hx - size * 0.55f, hy - size * 0.55f, size * 0.17f, size * 0.10f, COL_SHINE);
+  drawHeart(hx, hy, size, mixColor(HEART_RGB, FLASH_RGB, v.flash), v.tilt, v.squash);
+  // The shine on the upper left lobe, turned and squashed with the heart
+  float c = cosf(v.tilt), s = sinf(v.tilt);
+  float shineX = -0.55f * size * (1 + v.squash), shineY = 0.55f * size * (1 - v.squash);   // up is positive
+  fillTiltedEllipse(hx + c * shineX - s * shineY, hy - (s * shineX + c * shineY),
+                    size * 0.17f * (1 + v.squash), size * 0.10f * (1 - v.squash), v.tilt, COL_SHINE);
 
   drawRing(v.ringX, v.ringY, v.ring);
-  drawSparks(v.now);
+  drawSparks(v.now, v.tilt);
 
   switch (v.footer) {
     case FOOT_HINT:      drawCentered("Tap the heart to send", cx, 384 + v.oy, 2, COL_DIMTEXT); break;
@@ -594,10 +678,50 @@ int previewQr(const char *text, uint8_t *modules) {
 // and hearts floating up), 2 = a heart arrived from Sam, 3 = Sam is out of
 // reach, 4 = not set up yet, 5 = setup with a QR code (a gift, so it asks for
 // an invite code), 6 = joining with an invite code, but the code wasn't found,
-// 7 = can't reach the server, 8 = the chime was just muted with PWR.
+// 7 = can't reach the server, 8 = the chime was just muted with PWR,
+// 9 = device held sideways, heart still swinging round (squashed).
+// 100 and up: frames of a short film (50 per second) of someone turning the
+// device, for tools/preview/turn.sh.
+
+// The film: how far the device is turned (radians, anticlockwise) at t seconds
+float filmDeviceAngle(float t) {
+  struct Move { float start, length, to; };   // turn to `to` over `length` seconds
+  const Move moves[] = {{0.4f, 0.35f, 1.5708f},     // a quick quarter turn
+                        {1.6f, 0.45f, -1.5708f},    // flipped right over the other way
+                        {2.8f, 1.2f, -0.5f},        // slowly back, most of the way
+                        {4.3f, 0.25f, 0.0f}};       // and a little nudge upright
+  float angle = 0;
+  for (const auto &m : moves) {
+    if (t <= m.start) break;
+    float f = fminf((t - m.start) / m.length, 1);
+    f = f * f * (3 - 2 * f);   // ease in and out, like a hand
+    angle += (m.to - angle) * f;
+  }
+  return angle;
+}
+
 void drawScene(float value, bool) {
   int demo = value;
   View v = {};
+  if (demo >= 100) {
+    // Run the spring from the start of the film up to this frame; the sensor
+    // is assumed to be perfect here
+    float t = (value - 100) / 50;
+    Spin spin = {};
+    const float dt = 0.001f;
+    for (float now = 0; now < t; now += dt) {
+      float target = -filmDeviceAngle(now);
+      float speed = -(filmDeviceAngle(now + dt) + target) / dt;
+      spinStep(spin, target, speed, dt);
+    }
+    v.tilt = spin.tilt;
+    v.squash = spin.squash;
+    demo = 0;
+  } else if (demo == 9) {
+    v.tilt = 1.2f;
+    v.squash = 0.09f;
+    demo = 1;   // otherwise just like 1
+  }
   v.now = 10000;
   v.mode = demo == 4 ? MODE_UNSET : demo == 5 ? MODE_SETUP : demo == 6 || demo == 7 ? MODE_ENROLL : MODE_RUN;
   static uint8_t qr[45 * 45];
@@ -2189,8 +2313,142 @@ void playChime() {
   if (chimeTask && !muted) xTaskNotifyGive(chimeTask);
 }
 
+// ---- Motion sensor (QMI8658): which way is up ----
+// The accelerometer feels which way gravity pulls, which says where "up" is
+// while the device is held up. The gyro feels turning straight away, and keeps
+// working while the device lies flat (when gravity says nothing about up).
+// Together they give the angle the heart should turn to; the spring in
+// spinStep() then swings the heart there.
+// Registers as in the SensorLib library (QMI8658 driver).
+#define IMU_ADDR_A 0x6B   // Waveshare's example looks for it at either address
+#define IMU_ADDR_B 0x6A
+
+// How the sensor sits on the board, compared with the screen. If the heart
+// ends up sideways or upside down, set IMU_DEBUG to true and open the Serial
+// Monitor. Hold the device upright (top bar at the top) and read "up along
+// screen": y should be near +1 and x near 0.
+//   - x near +1 or -1 instead: set IMU_SWAP_XY to true, then check again.
+//   - y near -1: set IMU_Y_SIGN to -1.
+//   - Then lean the top to the right: x should go below 0. If it goes above
+//     0, set IMU_X_SIGN to -1.
+const bool IMU_SWAP_XY = false;   // the sensor's x runs up the screen
+const int  IMU_X_SIGN  = 1;       // -1: the sensor's x points left
+const int  IMU_Y_SIGN  = 1;       // -1: the sensor's y points down
+const bool IMU_DEBUG   = false;
+
+const float ACCEL_TRUST = 6;   // how fast the accelerometer corrects the gyro (per second)
+
+uint8_t imuAddr = 0;           // 0: no motion sensor found (the heart stays upright)
+bool imuRunning = false;
+bool imuFresh = true;          // next reading: start from the accelerometer, no swing
+float upAngle = 0;             // the angle the heart should be at (radians, anticlockwise)
+float gyroBias = 0;            // the gyro's small zero error (rad/s), learnt while still
+unsigned long lastImuUs = 0;
+Spin spin = {};                // the heart's actual angle, on its spring
+
+// Sensors on (true) or off (false, while the screen is off, to save the battery)
+void imuSetRunning(bool on) {
+  if (!imuAddr || on == imuRunning) return;
+  i2cWrite(imuAddr, 0x08, on ? 0x03 : 0x00);   // CTRL7: accelerometer + gyro on, or both off
+  imuRunning = on;
+  imuFresh = true;
+  lastImuUs = micros();
+}
+
+void imuBegin() {
+  for (uint8_t addr : {IMU_ADDR_A, IMU_ADDR_B}) {
+    if (i2cPresent(addr) && i2cRead(addr, 0x00) == 0x05) imuAddr = addr;   // WHO_AM_I
+    if (imuAddr) break;
+  }
+  if (!imuAddr) {
+    Serial.println("No motion sensor found: the heart won't turn");
+    return;
+  }
+  i2cWrite(imuAddr, 0x60, 0xB0);   // reset
+  delay(20);
+  i2cWrite(imuAddr, 0x02, 0x40);   // CTRL1: read several registers in one go, low byte first
+  i2cWrite(imuAddr, 0x03, 0x15);   // CTRL2: accelerometer ±4 g, 250 readings a second
+  i2cWrite(imuAddr, 0x04, 0x55);   // CTRL3: gyro ±512 °/s, 224 readings a second
+  i2cWrite(imuAddr, 0x06, 0x11);   // CTRL5: smoothing filters on for both
+  imuSetRunning(true);
+  Serial.printf("Motion sensor found at 0x%02X\n", imuAddr);
+}
+
+// One reading, turned to match the screen: (ux, uy) is "up" along the screen
+// in g (x right, y up), uz is out of the screen, and turnRate is how fast the
+// device is turning, anticlockwise as you look at the screen (rad/s)
+bool imuRead(float &ux, float &uy, float &uz, float &turnRate) {
+  Wire.beginTransmission(imuAddr);
+  Wire.write(0x35);   // AX_L: then AY, AZ, GX, GY, GZ, 2 bytes each
+  if (Wire.endTransmission() != 0) return false;
+  if (Wire.requestFrom(imuAddr, (uint8_t)12) != 12) return false;
+  int16_t raw[6];
+  for (auto &value : raw) {
+    uint8_t low = Wire.read();
+    value = (int16_t)((Wire.read() << 8) | low);
+  }
+  float ax = raw[0] / 8192.0f, ay = raw[1] / 8192.0f;   // ±4 g range
+  ux = IMU_X_SIGN * (IMU_SWAP_XY ? ay : ax);
+  uy = IMU_Y_SIGN * (IMU_SWAP_XY ? ax : ay);
+  uz = raw[2] / 8192.0f;
+  // Swapping or flipping one axis mirrors the sensor, which reverses its turning
+  int mirror = IMU_X_SIGN * IMU_Y_SIGN * (IMU_SWAP_XY ? -1 : 1);
+  turnRate = mirror * raw[5] * (512.0f / 32768.0f) * DEG_TO_RAD;
+  if (IMU_DEBUG) {
+    static unsigned long lastPrint = 0;
+    if (millis() - lastPrint >= 1000) {
+      lastPrint = millis();
+      Serial.printf("Motion: up along screen x=%.2f y=%.2f, out of screen %.2f, turning %.1f deg/s. "
+                    "(see IMU_SWAP_XY in the sketch)\n", ux, uy, uz, turnRate / DEG_TO_RAD);
+    }
+  }
+  return true;
+}
+
+// Reads the sensor (about 100 times a second: plenty for the screen, and each
+// reading keeps the shared I2C bus busy for over a millisecond) and moves the
+// heart's spring on
+void imuUpdate() {
+  if (!imuRunning) return;
+  unsigned long us = micros();
+  float dt = (us - lastImuUs) / 1e6f;
+  if (dt < 0.009f) return;
+  lastImuUs = us;
+  float ux, uy, uz, turnRate;
+  if (!imuRead(ux, uy, uz, turnRate)) return;
+  if (dt > 0.1f) dt = 0.1f;
+
+  float along = sqrtf(ux * ux + uy * uy);              // gravity along the screen, in g
+  float total = sqrtf(along * along + uz * uz);         // about 1 g when not being shaken
+  float seen = atan2f(-ux, uy);                         // where the accelerometer says up is
+  bool still = fabsf(total - 1) < 0.05f && fabsf(turnRate - gyroBias) < 0.1f;
+  if (still) gyroBias += (turnRate - gyroBias) * fminf(dt / 4, 1);   // learn the zero error over ~4 s
+  float heartTurn = -(turnRate - gyroBias);   // the device turns one way, the heart the other
+
+  // How much to believe the accelerometer: fully when held up, not at all when
+  // lying flat (up could be anywhere) or being shaken
+  float trust = fminf(fmaxf((along - 0.25f) / 0.35f, 0), 1);
+  if (fabsf(total - 1) > 0.3f) trust = 0;
+
+  if (imuFresh) {   // just woke: start from the accelerometer, without a swing
+    imuFresh = false;
+    if (trust > 0.5f) upAngle = seen;
+    spin = {upAngle, 0, 0, 0};
+    return;
+  }
+  upAngle = wrapAngle(upAngle + heartTurn * dt);
+  upAngle = wrapAngle(upAngle + wrapAngle(seen - upAngle) * fminf(trust * ACCEL_TRUST * dt, 1));
+  for (float left = dt; left > 0; left -= 0.005f) spinStep(spin, upAngle, heartTurn, fminf(left, 0.005f));
+}
+
+// Is the heart still swinging or jiggling? (then the screen redraws faster)
+bool spinMoving() {
+  return fabsf(spin.speed) > 0.02f || fabsf(spin.squash) > 0.003f || fabsf(wrapAngle(upAngle - spin.tilt)) > 0.005f;
+}
+
 // ---- Timing ----
 const unsigned long FRAME_MS = 33;           // ~30 frames per second
+const unsigned long FRAME_MOVING_MS = 16;    // ~60 while the heart turns, if the screen keeps up
 const unsigned long TOUCH_EVERY_MS = 20;     // check the touch chip 50 times a second
 const unsigned long TOUCH_EVERY_DARK_MS = 100;   // ... and 10 times a second while the screen is off
 const unsigned long REST_MS = 1;             // the pause between rounds of loop(), so the processor can doze
@@ -2242,9 +2500,11 @@ void setBrightness(uint8_t level) {
     gfx->flush();
     panel->displayOff();
     screenAsleep = true;
+    imuSetRunning(false);
   } else {
     if (screenAsleep) panel->displayOn();
     screenAsleep = false;
+    imuSetRunning(true);
     panel->setBrightness(level);
   }
   brightness = level;
@@ -2318,6 +2578,7 @@ void setup() {
 
   powerBegin();
   muteBegin();
+  imuBegin();
   if (chimeBegin()) Serial.println("Speaker ready");
   else Serial.println(CHIME_VOLUME > 0 ? "Speaker failed to start: no chime" : "Chime turned off");
 
@@ -2347,6 +2608,8 @@ void loop() {
     playChime();
   }
 
+  imuUpdate();   // which way is up
+
   // A tap on the heart (finger going down) sends a heart. Touches elsewhere,
   // like fingers at the edges holding the device, only wake the screen.
   unsigned long touchEvery = brightness == 0 ? TOUCH_EVERY_DARK_MS : TOUCH_EVERY_MS;
@@ -2357,7 +2620,7 @@ void loop() {
     bool down = readTouch(x, y);
     if (down && !fingerDown && now - lastTapMs >= MIN_TAP_GAP_MS) {
       lastTapMs = now;
-      if (onHeart(x, y)) {
+      if (onHeart(x, y, spin.tilt)) {
         char how[32];
         snprintf(how, sizeof how, "Tap at %d,%d", x, y);
         sendFrom(x, y, now, how);
@@ -2422,7 +2685,7 @@ void loop() {
     powerSaverUpdate();
   }
 
-  if (now - lastFrame < FRAME_MS) return;
+  if (now - lastFrame < (spinMoving() ? FRAME_MOVING_MS : FRAME_MS)) return;
   lastFrame = now;
   if (brightness == 0) return;   // screen off: nothing to draw
 
@@ -2482,6 +2745,8 @@ void loop() {
   unsigned long minute = now / 60000;
   v.ox = (int)(minute % 5) - 2;
   v.oy = (int)((minute / 5) % 5) - 2;
+  v.tilt = spin.tilt;
+  v.squash = spin.squash;
 
   drawView(v);
   gfx->flush();

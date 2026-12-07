@@ -119,12 +119,14 @@ flowchart TB
     TOUCH["Touch: FT3168 (v1, 0x38)<br/>or CST820 (v2, 0x15)"]
     EXP["TCA9554 IO expander 0x20<br/>screen and touch resets,<br/>PWR button on EXIO4"]
     CODEC["ES8311 audio codec 0x18"]
+    IMU["QMI8658 motion sensor 0x6B<br/>keeps the heart upright"]
     AMP["Speaker amplifier<br/>enable: GPIO 46"]
     BOOTA["BOOT button<br/>GPIO 0"]
     S3A -- "QSPI: CS 12, CLK 11, D0-D3 4-7" --> DISP
     S3A -- "I2C: SDA 15, SCL 14" --- TOUCH
     S3A -- "I2C" --- EXP
     S3A -- "I2C (control)" --- CODEC
+    S3A -- "I2C" --- IMU
     S3A -- "I2S: MCLK 16, BCLK 9, WS 45, DOUT 8" --> CODEC
     CODEC --> AMP
     BOOTA --> S3A
