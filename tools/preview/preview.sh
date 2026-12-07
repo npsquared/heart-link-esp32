@@ -2,7 +2,7 @@
 # Render a sketch's drawing code to a PNG on your computer, without the board.
 #
 # Usage:  tools/preview/preview.sh <sketch.ino> <value> [<value> ...]
-# Example: tools/preview/preview.sh hi_keets/hi_keets.ino 0 0.6 1.0
+# Example: tools/preview/preview.sh heart_link_amoled/heart_link_amoled.ino 0 1 2
 #
 # Each <value> is passed to the sketch's drawScene(value, showText) as one
 # frame; the frames are laid out side by side in preview.png.

@@ -1,0 +1,7 @@
+# Your settings, written by heart_link_server/setup-server.ps1: never committed
+heartlink_server.h
+secrets.h
+
+# Preview tool output
+tools/preview/build/
+/preview.png

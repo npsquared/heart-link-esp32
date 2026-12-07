@@ -1,8 +1,8 @@
 // Heart Link, touch-screen device (ESP32-S3-Touch-AMOLED-1.8).
 //
-// One device in a Heart Link group: two or more devices (sticks and AMOLED
-// boards, in any mix) that send hearts to each other, and only to each other.
-// Tap the screen (or press BOOT briefly) to send a heart to everyone in the
+// One device in a Heart Link group: two or more devices that send hearts to
+// each other, and only to each other.
+// Tap the heart (or press BOOT briefly) to send a heart to everyone in the
 // group: the heart here beats once and lights up, and a ring and little hearts
 // appear where you tapped. When someone sends one, the speaker plays a little
 // music-box chime, the heart beats and the message blinks with their name.
@@ -87,7 +87,7 @@ Arduino_OLED *panel = nullptr;   // created in setup(), once we know which scree
 Arduino_Canvas *gfx = nullptr;   // off-screen frame (in PSRAM), copied to the screen each frame
 uint8_t touchAddr = 0;
 
-// ==== LINK TYPES START (keep identical in heart_link_stick and heart_link_amoled) ====
+// ==== LINK TYPES START ====
 // Types for the LINK section further down. They're up here because the
 // Arduino IDE declares every function near the top of the sketch, and those
 // declarations need these types to exist already.
@@ -625,7 +625,7 @@ void drawScene(float value, bool) {
 #endif
 // ==== SCENE END ====
 
-// ==== LINK START (keep identical in heart_link_stick and heart_link_amoled) ====
+// ==== LINK START ====
 // How the devices of a group reach each other. Version 2: groups of any size.
 //
 // A device is set up in the admin panel (heart_link_server/admin-panel.ps1)
@@ -1618,7 +1618,7 @@ void enrollText(unsigned long now, const char *&heading, const char *&detail) {
 }
 // ==== LINK END ====
 
-// ==== PORTAL START (keep identical in heart_link_stick and heart_link_amoled) ====
+// ==== PORTAL START ====
 // The Wi-Fi setup page, for whoever owns the device (say, a gift). The device
 // starts its own Wi-Fi network, "HeartLink-XXXX", protected by a password
 // shown on its screen, along with a QR code that phones' cameras understand.

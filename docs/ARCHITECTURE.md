@@ -8,8 +8,8 @@ the admin panel, security, and how it behaves when parts fail.
 
 | | |
 |---|---|
-| **Devices** | Waveshare ESP32-S3-LCD-1.47 ("stick"), Waveshare ESP32-S3-Touch-AMOLED-1.8 ("AMOLED"), in any mix |
-| **Firmware** | [`heart_link_stick/`](../heart_link_stick/heart_link_stick.ino), [`heart_link_amoled/`](../heart_link_amoled/heart_link_amoled.ino) (Arduino, arduino-esp32 3.x / ESP-IDF 5.x), version 2 |
+| **Devices** | Waveshare ESP32-S3-Touch-AMOLED-1.8 ("AMOLED"). The protocol isn't tied to the board: an older sketch for the ESP32-S3-LCD-1.47 ("stick") speaks it too, and lives in [Esp32Display](https://github.com/npsquared/Esp32Display) |
+| **Firmware** | [`heart_link_amoled/`](../heart_link_amoled/heart_link_amoled.ino) (Arduino, arduino-esp32 3.x / ESP-IDF 5.x), version 2 |
 | **Server** | Mosquitto 2.x on a home Windows PC with the dynamic-security plugin, set up by [`heart_link_server/`](../heart_link_server/README.md) |
 | **Admin panel** | A browser page on the server PC ([`heart_link_server/admin/`](../heart_link_server/admin/)), served by `admin-panel.ps1` |
 | **Transports** | ESP-NOW (direct radio, long-range mode) **and** MQTT over TLS (internet), used at the same time |
@@ -75,7 +75,7 @@ erDiagram
 flowchart LR
   subgraph HOME_B["Another home, or a phone hotspot"]
     direction TB
-    D2["Device<br/>e.g. a stick"]
+    D2["Device<br/>e.g. a gift"]
     RB["Router or hotspot"]
   end
 
@@ -129,19 +129,6 @@ flowchart TB
     CODEC --> AMP
     BOOTA --> S3A
   end
-
-  subgraph ST["Stick"]
-    direction LR
-    S3B["ESP32-S3R8<br/>16 MB flash, 8 MB PSRAM"]
-    LCD["172x320 IPS LCD<br/>ST7789, column offset 34"]
-    LED["WS2812 RGB LED<br/>GPIO 38"]
-    BL["Backlight PWM<br/>GPIO 48"]
-    BOOTB["BOOT button<br/>GPIO 0 (left edge)"]
-    S3B -- "SPI: MOSI 45, SCLK 40, CS 42, DC 41, RST 39" --> LCD
-    S3B --> LED
-    S3B --> BL
-    BOOTB --> S3B
-  end
 ```
 
 The AMOLED sketch detects the board version at start-up by probing the touch controller's I2C address. 0x38 means
@@ -149,13 +136,13 @@ the original board (SH8601 screen); 0x15 means V2 (CO5300 screen, column offset 
 
 ## 5. Firmware architecture
 
-Both sketches share three sections that are byte-for-byte identical in the two `.ino` files and must be kept that
-way: **LINK TYPES** (near the top, because the Arduino IDE declares every function before the first function
-definition, and those declarations need the types), **LINK** (settings, USB set-up, invite codes, signing, peers,
-radio, MQTT, Wi-Fi) and **PORTAL** (the Wi-Fi setup page and its QR code). Everything else is per-board UI.
-Both folders also carry Project Nayuki's `qrcodegen` (MIT), and, made by `setup-server.ps1` and ignored by git,
-`heartlink_server.h`: the server's address, CA certificate and invite login. Without that file the sketches still
-build, and devices can only be set up over USB.
+The sketch has three sections that don't depend on the board, so another board's sketch can reuse them as they
+are (the stick sketch in Esp32Display does): **LINK TYPES** (near the top, because the Arduino IDE declares every
+function before the first function definition, and those declarations need the types), **LINK** (settings, USB
+set-up, invite codes, signing, peers, radio, MQTT, Wi-Fi) and **PORTAL** (the Wi-Fi setup page and its QR code).
+Everything else is the board's UI. The folder also carries Project Nayuki's `qrcodegen` (MIT), and, made by
+`setup-server.ps1` and ignored by git, `heartlink_server.h`: the server's address, CA certificate and invite login.
+Without that file the sketch still builds, and devices can only be set up over USB.
 
 ```mermaid
 flowchart TB
@@ -309,7 +296,7 @@ passwords.
 
 ### 7.1 Message format (both routes)
 
-Every message is the same 50-byte packed struct (`LinkMsg` in the sketches, `protocol.js` in the panel), sent as an
+Every message is the same 50-byte packed struct (`LinkMsg` in the sketch, `protocol.js` in the panel), sent as an
 ESP-NOW payload or an MQTT binary payload. Integers are little-endian.
 
 | Offset | Size | Field | Meaning |
@@ -456,7 +443,7 @@ flowchart LR
     ADM["dynsec-admin-password.txt, enroll-password.txt<br/>server.json, mosquitto.log"]
   end
 
-  HDR["heartlink_server.h<br/>in both sketch folders (git-ignored)"]
+  HDR["heartlink_server.h<br/>in the sketch folder (git-ignored)"]
 
   SETUP -- "certificates, config, admin password" --> DATA
   SETUP -- "config, start" --> SVC
@@ -548,5 +535,5 @@ flowchart LR
   USB.
 - **Renaming a device** means adding it again (its name is stored on the device and carried in its messages).
 - **Firmware builds aren't in CI.** The drawing code is checked with `tools/preview`, and the link code was tested on
-  a PC against a fake runtime. A CI job running `arduino-cli compile` for both sketches would catch core updates
-  breaking them.
+  a PC against a fake runtime. A CI job running `arduino-cli compile` for the sketch would catch core updates
+  breaking it.

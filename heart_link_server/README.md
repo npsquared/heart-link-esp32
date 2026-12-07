@@ -44,7 +44,7 @@ at the current one.
    this folder:
 
    ```powershell
-   cd D:\Scripts\Esp32Display\heart_link_server
+   cd D:\Scripts\heart-link-esp32\heart_link_server
    ```
 
 4. Run the updater set-up with your domain and token:
@@ -78,15 +78,15 @@ It:
   - devices connect on port 8883: encrypted, no anonymous access, and each device only into its own group
   - the admin panel connects on port 8884, from this PC only
 - opens port 8883 in Windows Firewall and restarts Mosquitto
-- writes `heartlink_server.h` into the `heart_link_stick` and `heart_link_amoled` folders: your server's address,
+- writes `heartlink_server.h` into the `heart_link_amoled` folder: your server's address,
   its certificate, and the login devices use to collect their settings with an invite code. Git ignores it, so it
-  never goes to GitHub. **Upload the sketches again after this**, so the devices include it.
+  never goes to GitHub. **Upload the sketch again after this**, so the devices include it.
 
 Everything private is kept in `C:\ProgramData\HeartLink`, which only administrators can read. Keep `ca.key` there
 private: anyone with it could pretend to be your server.
 
 Running the script again is safe: it keeps the certificate authority, the admin password, the invite login, and
-all groups and devices. If you change `-HostName` or make a new certificate authority, upload the sketches again.
+all groups and devices. If you change `-HostName` or make a new certificate authority, upload the sketch again.
 
 ## 3. Forward the port on your router
 
@@ -157,7 +157,7 @@ the wrong key is shown in red: that shouldn't happen.
 
 You don't need the devices plugged into this PC, or to know the new owners' Wi-Fi.
 
-1. Upload the sketch to both devices (stick and/or AMOLED; any mix works), after step 2, so they include
+1. Upload the sketch to both devices, after step 2, so they include
    `heartlink_server.h`. If a device was used before, erase it as you upload: in the Arduino IDE, set
    **Tools → Erase All Flash Before Sketch Upload → Enabled** for that upload (then set it back). A fresh device
    shows **Set me up** and a QR code.
@@ -193,12 +193,12 @@ Version 1 used one shared password and a `secrets.h` in each sketch. Version 2 r
 1. Run `git pull`, then run `setup-server.ps1` again (with the same `-HostName`). Devices still on version 1 can't
    connect any more.
 2. Install **ArduinoJson** in the Arduino IDE's Library Manager (by Benoit Blanchon, version 7), if you haven't.
-3. Upload the new `heart_link_stick` and `heart_link_amoled`. Each shows "Not set up yet".
+3. Upload the new `heart_link_amoled` to each device. Each shows "Not set up yet".
 4. Open the admin panel, make a group for your pair, and add both devices. Preload your home Wi-Fi networks (and the
    phone hotspot) when you add them.
 
 Coming from an earlier version 2: run `setup-server.ps1` again (it adds the invite login and writes
-`heartlink_server.h`), restart the admin panel, and upload the sketches again. Devices already set up keep working.
+`heartlink_server.h`), restart the admin panel, and upload the sketch again. Devices already set up keep working.
 
 The old `secrets.h` files in the sketch folders aren't used any more; you can delete them.
 
@@ -218,7 +218,7 @@ The old `secrets.h` files in the sketch folders aren't used any more; you can de
 | A set-up device stays "searching" | Its Serial Monitor says why it can't reach the server, as a line starting `Internet: can't connect to` |
 | A gifted device says "Code not found" | The code was mistyped, cancelled or already used. Check the group in the panel: an unused code shows as "Invite not used yet". Hold BOOT for 5 seconds and enter it again |
 | A gifted device says "That didn't work" | Its settings were damaged. **Cancel** the invite in the panel, make a new one, and enter the new code |
-| **Invite devices** says to run setup-server.ps1 again | You set up the server before invite codes existed: run `setup-server.ps1` again, restart the panel, and upload the sketches again |
+| **Invite devices** says to run setup-server.ps1 again | You set up the server before invite codes existed: run `setup-server.ps1` again, restart the panel, and upload the sketch again |
 | The device's Serial Monitor says `Wi-Fi: none of my networks found` | Hold BOOT for 5 seconds and choose the Wi-Fi again on the setup page (2.4 GHz networks only) |
 | The Mosquitto service starts, then stops by itself | Its log says why: `Get-Content C:\ProgramData\HeartLink\mosquitto.log -Tail 20` |
 | See what Mosquitto is doing | Its log is `C:\ProgramData\HeartLink\mosquitto.log` (logins, disconnections, errors). For more detail, stop the service (`Stop-Service mosquitto`), then run `& "C:\Program Files\mosquitto\mosquitto.exe" -c "C:\Program Files\mosquitto\mosquitto.conf" -v` and watch. Press Ctrl+C and `Start-Service mosquitto` when done |
