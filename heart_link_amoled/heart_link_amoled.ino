@@ -7,6 +7,9 @@
 // appear where you tapped. When someone sends one, the speaker plays a little
 // music-box chime, the heart beats and the message blinks with their name.
 // Holding BOOT for 5 seconds opens the Wi-Fi setup page.
+// A short press of PWR (the other side button) mutes or unmutes the chime;
+// the setting is kept when the device restarts. (Holding PWR for 6 seconds
+// still switches the device off: the power chip does that by itself.)
 //
 // Nearby devices talk directly by radio (ESP-NOW, with Espressif's long-range
 // mode): no router or internet needed. Far apart, for example in two homes,
@@ -63,6 +66,7 @@ const int CPU_MHZ = 160;       // processor speed: 160 is plenty, and uses less 
 #define I2C_SDA   15    // touch, IO expander, power chip, clock and motion sensor share this bus
 #define I2C_SCL   14
 #define BOOT_BTN  0     // the BOOT button: reads LOW while pressed
+#define PWR_BTN_BIT 0x10   // the PWR button: pin 4 (EXIO4) of the IO expander, reads HIGH while pressed
 #define TOUCH_INT 21    // the touch chip pulls this low when a finger touches
 
 // Speaker: the ESP32 sends sound over I2S to the ES8311 audio chip, which
@@ -91,7 +95,7 @@ uint8_t touchAddr = 0;
 // Types for the LINK section further down. They're up here because the
 // Arduino IDE declares every function near the top of the sketch, and those
 // declarations need these types to exist already.
-const char *FW_VERSION = "2.1.0";
+const char *FW_VERSION = "2.2.0";
 
 // Your server, for devices set up with an invite code instead of over USB.
 // setup-server.ps1 writes heartlink_server.h (ignored by git); without it,
@@ -233,7 +237,7 @@ Spark sparks[MAX_SPARKS];
 enum LinkStatus : uint8_t { LINK_NONE, LINK_ONLINE, LINK_NEARBY };
 
 // What the bottom line says about the last heart we sent
-enum Footer : uint8_t { FOOT_HINT, FOOT_SENDING, FOOT_DELIVERED, FOOT_PARTIAL, FOOT_FAILED, FOOT_HOLD };
+enum Footer : uint8_t { FOOT_HINT, FOOT_SENDING, FOOT_DELIVERED, FOOT_PARTIAL, FOOT_FAILED, FOOT_HOLD, FOOT_MUTED, FOOT_UNMUTED };
 
 // What the whole screen shows
 enum Mode : uint8_t { MODE_RUN, MODE_UNSET, MODE_SETUP, MODE_ENROLL };
@@ -270,6 +274,7 @@ struct View {
   bool  hasPower;    // the power chip answered: show the battery
   int   battery;     // battery level 0-100, or -1: no battery
   bool  charging;    // the battery is charging
+  bool  muted;       // the chime is muted (PWR button): a crossed-out speaker
 };
 
 // A colour part way between two colours (f = 0 gives a, f = 1 gives b)
@@ -429,6 +434,16 @@ void drawInfo(const View &v) {
 const int TOPBAR_Y = 8;        // top of its 16-pixel-high text
 const int TOPBAR_MARGIN = 30;  // from the screen's sides (its corners are rounded)
 
+// A speaker with a cross after it, 20 x 16 pixels, at (x, y): the chime is muted
+void drawMutedIcon(int x, int y) {
+  gfx->fillRect(x, y + 5, 4, 6, COL_PLAIN);                          // the speaker's back
+  gfx->fillTriangle(x + 2, y + 8, x + 9, y + 1, x + 9, y + 15, COL_PLAIN);   // its cone
+  for (int d = 0; d < 2; d++) {                                      // the cross, 2 pixels thick
+    gfx->drawLine(x + 12 + d, y + 4, x + 18 + d, y + 12, COL_BAD);
+    gfx->drawLine(x + 12 + d, y + 12, x + 18 + d, y + 4, COL_BAD);
+  }
+}
+
 void drawTopBar(const View &v) {
   int y = TOPBAR_Y + v.oy;
   int x = TOPBAR_MARGIN + v.ox;
@@ -449,12 +464,16 @@ void drawTopBar(const View &v) {
     gfx->print("No Wi-Fi");
   }
 
-  if (!v.hasPower) return;
   int right = SCREEN_W - TOPBAR_MARGIN + v.ox;
+  if (!v.hasPower) {
+    if (v.muted) drawMutedIcon(right - 20, y);
+    return;
+  }
   if (v.battery < 0) {   // no battery: running from USB
     gfx->setTextColor(COL_DIMTEXT);
     gfx->setCursor(right - 3 * 12, y + 1);
     gfx->print("USB");
+    if (v.muted) drawMutedIcon(right - 3 * 12 - 28, y);
     return;
   }
   // The battery: an outline with a nub, filled to its level
@@ -475,6 +494,7 @@ void drawTopBar(const View &v) {
   gfx->setTextColor(v.battery <= 20 && !v.charging ? COL_BAD : COL_PLAIN);
   gfx->setCursor(bx - 6 - (int)strlen(pct) * 12, y + 1);
   gfx->print(pct);
+  if (v.muted) drawMutedIcon(bx - 6 - (int)strlen(pct) * 12 - 28, y);
 }
 
 void drawView(const View &v) {
@@ -547,6 +567,8 @@ void drawView(const View &v) {
     }
     case FOOT_FAILED:    drawCentered("Didn't arrive. Try again?", cx, 384 + v.oy, 2, COL_BAD); break;
     case FOOT_HOLD:      drawCentered("Keep holding for Wi-Fi setup", cx, 384 + v.oy, 2, COL_ONLINE); break;
+    case FOOT_MUTED:     drawCentered("Sound off", cx, 384 + v.oy, 2, COL_BAD); break;
+    case FOOT_UNMUTED:   drawCentered("Sound on", cx, 384 + v.oy, 2, COL_GOOD); break;
   }
 
   if (v.sent > 0 || v.received > 0) {
@@ -572,12 +594,12 @@ int previewQr(const char *text, uint8_t *modules) {
 // and hearts floating up), 2 = a heart arrived from Sam, 3 = Sam is out of
 // reach, 4 = not set up yet, 5 = setup with a QR code (a gift, so it asks for
 // an invite code), 6 = joining with an invite code, but the code wasn't found,
-// 7 = can't reach the server.
+// 7 = can't reach the server, 8 = the chime was just muted with PWR.
 void drawScene(float value, bool) {
   int demo = value;
   View v = {};
   v.now = 10000;
-  v.mode = demo == 4 ? MODE_UNSET : demo == 5 ? MODE_SETUP : demo >= 6 ? MODE_ENROLL : MODE_RUN;
+  v.mode = demo == 4 ? MODE_UNSET : demo == 5 ? MODE_SETUP : demo == 6 || demo == 7 ? MODE_ENROLL : MODE_RUN;
   static uint8_t qr[45 * 45];
   v.qrSize = previewQr("WIFI:T:WPA;S:HeartLink-2B4C;P:40718823;;", qr);
   v.qr = qr;
@@ -602,16 +624,17 @@ void drawScene(float value, bool) {
   v.showText = true;
   v.sent = demo == 0 ? 0 : 5;
   v.received = demo == 0 ? 0 : 2;
-  v.footer = demo == 0 ? FOOT_HINT : demo == 1 ? FOOT_DELIVERED : demo == 2 ? FOOT_HINT : FOOT_FAILED;
+  v.footer = demo == 0 ? FOOT_HINT : demo == 1 ? FOOT_DELIVERED : demo == 2 ? FOOT_HINT : demo == 8 ? FOOT_MUTED : FOOT_FAILED;
+  v.muted = demo == 3 || demo == 8;
   v.flash = demo == 1 ? 0.6f : 0;
   v.ring = demo == 1 ? 0.35f : -1;
   v.ringX = 250;
   v.ringY = 300;
   const char *wifi[] = {"HomeNet", "Sam's iPhone", "A-very-long-network-name", nullptr};
-  v.wifiName = demo < 4 ? wifi[demo] : nullptr;
-  v.wifiBars = 4 - demo;
+  v.wifiName = demo < 4 ? wifi[demo] : demo == 8 ? wifi[2] : nullptr;
+  v.wifiBars = demo == 8 ? 3 : 4 - demo;
   v.hasPower = true;
-  v.battery = demo == 0 ? 76 : demo == 1 ? 42 : demo == 2 ? -1 : 12;
+  v.battery = demo == 0 ? 76 : demo == 1 ? 42 : demo == 2 ? -1 : demo == 8 ? 100 : 12;
   v.charging = demo == 1;
   for (auto &s : sparks) s.alive = false;
   if (demo == 1) {
@@ -2127,8 +2150,43 @@ bool chimeBegin() {
   return xTaskCreatePinnedToCore(chimeLoop, "chime", 4096, nullptr, 2, &chimeTask, 0) == pdPASS;
 }
 
+// ---- Mute: the PWR button ----
+// PWR is wired to the power chip (a short press switches the device on, a
+// 6-second hold switches it off) and also to pin 4 of the IO expander, so the
+// sketch can see it: a short press while it's running mutes or unmutes the
+// chime. Kept in flash, so it stays muted after a restart.
+bool muted = false;
+unsigned long muteChangedMs = 0;   // for the "Sound off" / "Sound on" message
+bool everMuteChanged = false;
+bool pwrDown = true;               // true until we've seen it up: the press that switched the device on doesn't count
+unsigned long pwrStartMs = 0;
+bool pwrWoke = false;              // that press only woke the screen
+const unsigned long PWR_CHECK_MS = 50;       // check the PWR button this often (it's on the I2C bus)
+const unsigned long PWR_SHORT_MS = 1500;     // shorter than this: mute/unmute (longer: probably heading for power off)
+
+void muteBegin() {
+  prefs.begin("heartlink", true);
+  muted = prefs.getBool("muted", false);
+  prefs.end();
+  if (muted) Serial.println("Chime muted (press PWR to unmute)");
+}
+
+void setMuted(bool on, unsigned long now) {
+  muted = on;
+  muteChangedMs = now;
+  everMuteChanged = true;
+  prefs.begin("heartlink", false);
+  prefs.putBool("muted", muted);
+  prefs.end();
+  Serial.println(muted ? "PWR button: chime muted" : "PWR button: chime on");
+}
+
+bool pwrPressed() {
+  return i2cRead(EXPANDER_ADDR, 0x00) & PWR_BTN_BIT;   // input port register
+}
+
 void playChime() {
-  if (chimeTask) xTaskNotifyGive(chimeTask);
+  if (chimeTask && !muted) xTaskNotifyGive(chimeTask);
 }
 
 // ---- Timing ----
@@ -2259,6 +2317,7 @@ void setup() {
   wake(millis());
 
   powerBegin();
+  muteBegin();
   if (chimeBegin()) Serial.println("Speaker ready");
   else Serial.println(CHIME_VOLUME > 0 ? "Speaker failed to start: no chime" : "Chime turned off");
 
@@ -2330,6 +2389,22 @@ void loop() {
   }
   bool holding = lastButton && !pressUsed && canSetup && now - pressStartMs >= SHORT_PRESS_MS;
 
+  // PWR: a short press mutes or unmutes the chime
+  static unsigned long lastPwrCheckMs = 0;
+  if (now - lastPwrCheckMs >= PWR_CHECK_MS) {
+    lastPwrCheckMs = now;
+    bool down = pwrPressed();
+    if (down && !pwrDown) {
+      pwrStartMs = now;
+      pwrWoke = brightness == 0;   // like BOOT: a press on a dark screen only wakes it
+      wake(now);
+    } else if (!down && pwrDown && pwrStartMs && !pwrWoke && now - pwrStartMs < PWR_SHORT_MS) {
+      setMuted(!muted, now);
+      wake(now);
+    }
+    pwrDown = down;
+  }
+
   // Keep the screen on while it shows setup instructions or progress
   if (portalActive || holding || enrolling()) wake(now);
   if (now - lastActivity > OFF_AFTER_MS) setBrightness(0);
@@ -2365,6 +2440,7 @@ void loop() {
   v.hasPower = powerChip;
   v.battery = batteryLevel;
   v.charging = batteryCharging;
+  v.muted = muted;
   v.deviceId = myId;
   v.apName = apName;
   v.apPass = apPass;
@@ -2396,6 +2472,7 @@ void loop() {
   bool showResult = now - sendStateMs < RESULT_SHOW_MS;
   v.footer = FOOT_HINT;
   if (holding) v.footer = FOOT_HOLD;
+  else if (everMuteChanged && now - muteChangedMs < RESULT_SHOW_MS) v.footer = muted ? FOOT_MUTED : FOOT_UNMUTED;
   else if (sendState == SEND_PENDING) v.footer = FOOT_SENDING;
   else if (showResult && sendState == SEND_DELIVERED) v.footer = FOOT_DELIVERED;
   else if (showResult && sendState == SEND_PARTIAL) v.footer = FOOT_PARTIAL;

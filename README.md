@@ -74,6 +74,10 @@ port before each upload. You don't need any of the libraries from Waveshare's re
   **Delivered**, **All 3 got it**, **2 of 3 got it**, or **Not delivered**.
 - **When a heart arrives:** the heart beats for 6 seconds, the message blinks with **from <name>** under it, and
   the speaker plays a little music-box chime (C-E-G, even with the screen off).
+- **Mute (AMOLED):** press **PWR**, the other side button, briefly to mute or unmute the chime. The screen says
+  **Sound off** or **Sound on**, and while muted the top bar shows a crossed-out speaker next to the battery. The
+  device remembers it after a restart. Hearts still arrive and beat, just silently. On a dark screen the first press
+  only wakes it. Holding PWR for 6 seconds still switches the device off.
 - **Top bar:** on the left, the Wi-Fi network the device is on, with signal bars (or **No Wi-Fi**); on the right,
   the battery level, red at 20% or less, with a lightning bolt while charging. Without a battery it says **USB**.
   The level comes from the board's AXP2101 power chip.
@@ -113,7 +117,7 @@ At the top of the sketch:
 | `LINK_CHANNEL` | The radio channel (1-13) used while a device isn't on Wi-Fi. The same on every device. |
 | `BEAT_SHOW_MS` | How long a heart beats after it arrives. |
 | `DIM_AFTER_MS`, `OFF_AFTER_MS` | When the screen dims and then turns off. A heart arriving, a tap anywhere on the screen or a BOOT press wakes it. The first tap or press on a dark screen only wakes it. |
-| `CHIME_VOLUME` | How loud the chime is when a heart arrives, 0-100. `0` turns it off. |
+| `CHIME_VOLUME` | How loud the chime is when a heart arrives, 0-100. `0` turns it off for good; the PWR button mutes it for now. |
 | `POWER_SAVER` | `true`: on battery, with the server connected, the radio dozes to save power. See [Battery life](#battery-life). |
 | `CPU_MHZ` | Processor speed: `160` (the default), or `240` for the fastest animation at some cost in battery. |
 | `BOARD_VERSION` | Leave at `0`. See the note below. |
@@ -201,7 +205,7 @@ up yet, `5` Wi-Fi setup with its QR code, `6` an invite code not found, `7` can'
 | Compile error: `ArduinoJson.h` not found | Install ArduinoJson (by Benoit Blanchon, version 7) from the Library Manager |
 | Compile error: "Sketch too big" | Set **Tools → Partition Scheme** to **16M Flash (3MB APP/9.9MB FATFS)** |
 | Screen stays black | Check the Serial Monitor. If it says the canvas failed, set **PSRAM** to **OPI PSRAM**. Otherwise, set `BOARD_VERSION` to the version it didn't detect |
-| No chime | Check the Serial Monitor says `Speaker ready`, and that `CHIME_VOLUME` isn't `0` |
+| No chime | Check for a crossed-out speaker in the top bar (muted: press PWR), that the Serial Monitor says `Speaker ready`, and that `CHIME_VOLUME` isn't `0` |
 | Compile error: `es8311.h` not found | Keep the three `es8311` files in the `heart_link_amoled` folder next to the `.ino` |
 | Compile error: `Arduino_CO5300` or `Arduino_SH8601` not declared | Update GFX Library for Arduino to 1.6.4 or newer |
 | Compile error about `RGB565_…` | Install or update GFX Library for Arduino (older versions used names like `BLACK`) |
