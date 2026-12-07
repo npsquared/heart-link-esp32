@@ -18,8 +18,8 @@
     5. Saves the server's address for the admin panel (server.json), and for the
        sketches (heartlink_server.h in each sketch folder, which git ignores), so a
        device can join with an invite code instead of being plugged into this PC.
-    6. With -UPnP: asks your router to forward port 8883 to this PC (as Plex does
-       for its own port), and adds a scheduled task that asks again every 30 minutes.
+    6. With -UPnP: asks your router to forward port 8883 to this PC, and adds a
+       scheduled task that asks again every 30 minutes.
        Without -UPnP, forward the port in your router's settings yourself.
 
   Running it again keeps the certificate authority, the admin password and all

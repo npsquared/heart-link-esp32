@@ -1,7 +1,6 @@
 <#
-  Asks your router (by UPnP) to forward TCP port 8883 to this PC, the way Plex
-  opens its own port. You don't run this yourself: setup-server.ps1 -UPnP copies
-  it to C:\ProgramData\HeartLink and runs it, and the scheduled task
+  Asks your router (by UPnP) to forward TCP port 8883 to this PC.
+  You don't run this yourself: setup-server.ps1 -UPnP copies it to C:\ProgramData\HeartLink and runs it, and the scheduled task
   "Heart Link UPnP forward" runs it again every 30 minutes, because routers can
   forget these forwards when they restart, and this PC's local address can change.
 

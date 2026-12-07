@@ -1,6 +1,6 @@
 # Heart Link server and admin panel (Windows)
 
-Your Windows PC (the one running Plex) runs **Mosquitto**, a small message server. Heart Link devices connect to
+Your Windows PC runs **Mosquitto**, a small message server. Heart Link devices connect to
 it over their home Wi-Fi and the internet, so hearts get through at any distance. Devices near each other also
 talk directly by radio.
 
@@ -93,7 +93,7 @@ all groups and devices. If you change `-HostName` or make a new certificate auth
 Your router blocks connections from the internet unless it's told to pass them on. Devices at home don't need
 this, but devices anywhere else do. There are two ways.
 
-### Option A: let the script ask the router (UPnP), as Plex can
+### Option A: let the script ask the router (UPnP)
 
 Run the set-up again with `-UPnP`:
 
@@ -117,7 +117,7 @@ and add:
 | Internal IP address | this PC's local address: `(Get-NetIPAddress -InterfaceAlias Wi-Fi -AddressFamily IPv4).IPAddress` |
 | Internal port | 8883 |
 
-To check it from outside, enter your Plex "Public" address and port 8883 at an online port checker such as
+To check it from outside, enter your public address and port 8883 at an online port checker such as
 canyouseeme.org. It should say "Success".
 
 ## 4. The admin panel
