@@ -110,6 +110,15 @@ struct WifiNetwork {
   bool backup;   // a phone hotspot: only used when none of the other networks is around
 };
 
+// A network of ours that a scan found (see wifiTask). Declared up here, with the
+// other types, because the Arduino IDE puts its function prototypes up here.
+struct WifiSighting {
+  int index;          // in the device's list of networks
+  int32_t rssi;       // signal strength, dBm
+  int32_t channel;
+  uint8_t bssid[6];   // which access point (a big network has several)
+};
+
 // Everything the admin panel stores on the device (in its flash memory),
 // except the server's certificate, which is in serverCa
 struct DeviceConfig {
@@ -1258,13 +1267,6 @@ const unsigned long WIFI_RETRY_MS = 20000;            // none of ours in range: 
 const unsigned long BACKUP_CHECK_MS = 2UL * 60 * 1000;    // on a hotspot: look for an everyday network this often
 const unsigned long BACKUP_CHECK_SLOW_MS = 10UL * 60 * 1000;   // ...or this often, after one wouldn't let us in
 const int MOVE_MIN_RSSI = -80;   // an everyday network weaker than this (dBm) isn't worth leaving a hotspot for
-
-struct WifiSighting {
-  int index;          // in the device's list of networks
-  int32_t rssi;       // signal strength, dBm
-  int32_t channel;
-  uint8_t bssid[6];   // which access point (a big network has several)
-};
 
 // Everyday networks before backup ones; then the stronger signal first
 bool betterSighting(const WifiSighting &a, const WifiSighting &b, const WifiNetwork *nets) {
