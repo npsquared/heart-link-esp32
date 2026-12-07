@@ -1,6 +1,6 @@
 # Heart Link: system design
 
-Heart Link is a "thinking of you" messenger for **groups** of small devices. A double-tap on one device makes the heart
+Heart Link is a "thinking of you" messenger for **groups** of small devices. A tap on one device makes the heart
 beat on every other device in its group, with the sender's name and a chime, wherever the devices are. Groups are
 private to each other, a group can have any number of devices, and groups can be given away as gifts. This
 document describes the whole system end to end: hardware, firmware, the wireless protocol, the self-hosted server,
@@ -372,7 +372,7 @@ sequenceDiagram
   participant B as Device B (nearby)
   participant C as Device C (far away)
 
-  U->>A: double-tap / short BOOT press
+  U->>A: tap / short BOOT press
   Note over A: sendHeart(): seq = nextSeq++<br/>expected = devices reachable now (B and C)
   par Radio, every 250 ms
     A->>R: HEART(seq), signed
