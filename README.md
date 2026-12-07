@@ -14,6 +14,7 @@ ESP32-S3 with a 1.8" 368×448 AMOLED touchscreen, speaker and battery charger.
 | [`heart_link_amoled/`](heart_link_amoled/heart_link_amoled.ino) | The sketch for each device (Arduino). |
 | [`heart_link_server/`](heart_link_server/README.md) | Your own server (Mosquitto on a Windows PC) and the browser-based admin panel where you manage groups, devices and invite codes. |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | The system design: devices, radio, server, protocol, security, and how it behaves when parts fail. |
+| [`docs/WITHOUT-YOUR-OWN-SERVER.md`](docs/WITHOUT-YOUR-OWN-SERVER.md) | Using a hosted MQTT broker instead of running Mosquitto yourself. |
 | [`tools/preview/`](tools/preview/preview.sh) | Renders the sketch's screens to a PNG on your computer, without the board. |
 
 An older Heart Link sketch for the ESP32-S3-LCD-1.47 ("stick") speaks the same protocol and works with this
@@ -49,6 +50,10 @@ port before each upload. You don't need any of the libraries from Waveshare's re
 
 1. **Server and admin panel**, once, on your Windows PC: follow
    **[heart_link_server/README.md](heart_link_server/README.md)**.
+
+   Don't want to run a server? Devices can use a hosted MQTT broker instead, set up by hand over USB, without the
+   admin panel or invite codes: see **[Heart Link without your own server](docs/WITHOUT-YOUR-OWN-SERVER.md)**, which
+   replaces these steps.
 2. **Upload** [`heart_link_amoled`](heart_link_amoled/heart_link_amoled.ino) to each device. It's the same sketch
    for every device: nothing personal is compiled in. The server set-up writes `heartlink_server.h` (your server's
    address and certificate) into the sketch folder, and the sketch includes it; git ignores it. A new device shows
