@@ -89,6 +89,10 @@ code, .mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; f
 .state.never .dot { background: transparent; border: 1.5px dashed var(--off); }
 .state.invite .dot { background: transparent; border: 1.5px dashed var(--accent); }
 .no-members { color: var(--muted); padding: 12px 8px 4px; }
+.fw-note { color: var(--muted); font-size: 12px; }
+.group-offer { color: var(--muted); font-size: 13px; }
+.update-devices { margin: 8px 0; padding-left: 18px; font-size: 14px; }
+.update-devices li { margin: 4px 0; }
 
 button {
   font: inherit; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--text);

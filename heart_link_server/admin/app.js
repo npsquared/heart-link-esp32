@@ -6,6 +6,8 @@
 //   - live device status: heartlink/v2/<group>/<device>/status (retained)
 //   - activity: heartlink/v2/<group>/<device>/msg
 //   - invites: heartlink/enroll/<enrollment id> (retained, encrypted with the code)
+//   - firmware updates: heartlink/v2/<group>/admin/update/<board> (the offer) and
+//     .../admin/firmware/<board> (the file), both retained
 // Devices are set up over USB with Web Serial (Edge / Chrome), or with an
 // invite code that the device's owner types into its Wi-Fi setup page.
 'use strict';
@@ -25,7 +27,8 @@ const state = {
   connected: false,
   groups: new Map(),   // gid -> { gid, name, key, created, members: [deviceId] }
   devices: new Map(),  // login -> { id, name, board, gid, invite }
-  status: new Map(),   // login -> { online, name, board, fw, id, at }
+  status: new Map(),   // login -> { online, name, board, fw, id, update, at }
+  offers: new Map(),   // "<gid>/<board>" -> firmware update offer { version, size, sha256, id, at }
   pending: new Map(),  // dynsec correlation id -> { resolve, reject, timer }
   wizard: null,
 };
@@ -173,7 +176,8 @@ function connect() {
     state.connected = true;
     setConn('ok', `Connected to ${cfg.host}`);
     $('#newGroupBtn').disabled = false;
-    client.subscribe([DYNSEC + '/response', 'heartlink/v2/+/+/status', 'heartlink/v2/+/+/msg'], { qos: 1 });
+    client.subscribe([DYNSEC + '/response', 'heartlink/v2/+/+/status', 'heartlink/v2/+/+/msg',
+      'heartlink/v2/+/admin/update/+'], { qos: 1 });
     try {
       await bootstrap();
     } catch (e) {
@@ -311,6 +315,7 @@ async function refresh() {
 function onMessage(topic, payload) {
   if (topic === DYNSEC + '/response') return onDynsecResponse(payload.toString());
   const parts = topic.split('/'); // heartlink/v2/<gid>/<device>/<status|msg>
+  if (parts.length === 6 && parts[3] === 'admin' && parts[4] === 'update') return onOffer(parts[2], parts[5], payload);
   if (parts.length !== 5) return;
   const [, , gid, dev, kind] = parts;
   if (kind === 'status') return onStatus(gid, dev, payload);
@@ -397,6 +402,7 @@ function renderGroup(g) {
     return h('tr', {},
       h('td', {}, h('strong', {}, d.name)),
       h('td', {}, board === 'amoled' ? 'AMOLED' : board === 'stick' ? 'Stick' : board || '-'),
+      h('td', {}, s?.fw || '-', s?.update && h('div', { class: 'fw-note' }, s.update)),
       h('td', {}, h('span', { class: 'state ' + cls }, h('span', { class: 'dot' }), label)),
       h('td', { class: 'mono' }, pending ? formatInvite(d.invite.code) : s?.id || d.id),
       h('td', { class: 'right' },
@@ -409,15 +415,19 @@ function renderGroup(g) {
         h('h2', {}, g.name),
         h('span', { class: 'group-meta' },
           `${members.length} device${members.length === 1 ? '' : 's'}, ${online} online · id `,
-          h('span', { class: 'mono' }, g.gid))),
+          h('span', { class: 'mono' }, g.gid)),
+        ...offersFor(g.gid).map(([board, o]) => h('span', { class: 'group-offer' },
+          `Firmware ${o.version} offered to ${boardName(board)} devices `,
+          h('button', { class: 'ghost small', onclick: () => withdrawOffer(g, board) }, 'Stop offering')))),
       h('div', { class: 'group-actions' },
         h('button', { class: 'primary small', onclick: () => openWizard(g) }, 'Add device'),
         h('button', { class: 'small', onclick: () => openInvite(g) }, 'Invite devices'),
         h('button', { class: 'small', onclick: () => sendTestHeart(g), disabled: !members.length }, 'Send test heart'),
+        h('button', { class: 'small', onclick: () => openUpdate(g), disabled: !members.length }, 'Update firmware'),
         h('button', { class: 'ghost small danger', onclick: () => deleteGroup(g) }, 'Delete group'))),
     members.length
       ? h('table', { class: 'members' },
-          h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Board'), h('th', {}, 'Status'), h('th', {}, 'Device id / invite code'), h('th', {}))),
+          h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Board'), h('th', {}, 'Firmware'), h('th', {}, 'Status'), h('th', {}, 'Device id / invite code'), h('th', {}))),
           h('tbody', {}, rows))
       : h('p', { class: 'no-members' },
           'No devices yet. Plug one in and choose "Add device", or "Invite devices" for devices you give away.'));
@@ -496,6 +506,7 @@ async function deleteGroup(g) {
       if (d) await clearInvite(d);
       await clearStatus(g.gid, id);
     }
+    for (const [board] of offersFor(g.gid)) await clearOffer(g.gid, board);
     log(`Deleted group "${g.name}"`);
     await refresh();
   } catch (e) { toast('Could not delete: ' + e.message, true); }
@@ -512,6 +523,148 @@ async function sendTestHeart(g) {
   state.client.publish(`heartlink/v2/${g.gid}/admin/msg`, msg, { qos: 1 });
   log(`♥ You sent a test heart to "${g.name}"`);
   toast('Test heart sent');
+}
+
+// ---------------------------------------------------------------- firmware updates
+// Pushes a firmware file to a group's devices through the broker, so devices in
+// other homes update without a USB cable. The file and a small offer are both
+// retained, so a device that's off now updates when it next connects. A device
+// fetches the file only if it's offered a version it isn't running, checks its
+// SHA-256 and the board marker in it, installs it, and goes back to its old
+// version if the new one can't reach the server. See "Firmware updates" in the
+// sketch.
+const FW_FIRST_REMOTE = '2.4.0';   // the first firmware that can update itself
+const FW_MAX_SIZE = 0x300000;      // one app slot in "16M Flash (3MB APP/9.9MB FATFS)"
+
+const boardName = (b) => (b === 'amoled' ? 'AMOLED' : b === 'stick' ? 'Stick' : b);
+
+function fwTopics(gid, board) {
+  return { offer: `heartlink/v2/${gid}/admin/update/${board}`, image: `heartlink/v2/${gid}/admin/firmware/${board}` };
+}
+
+function offersFor(gid) {
+  return [...state.offers].filter(([k]) => k.startsWith(gid + '/')).map(([k, o]) => [k.slice(gid.length + 1), o]);
+}
+
+function onOffer(gid, board, payload) {
+  const o = payload.length ? parseJson(payload.toString(), null) : null;
+  if (o) state.offers.set(`${gid}/${board}`, o);
+  else state.offers.delete(`${gid}/${board}`);
+  render();
+}
+
+// -1, 0 or 1, comparing "2.3.0"-style versions number by number
+function compareVersions(a, b) {
+  const pa = String(a).split(/[.-]/), pb = String(b).split(/[.-]/);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = parseInt(pa[i] || '0', 10) || 0, y = parseInt(pb[i] || '0', 10) || 0;
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+// Checks a file from Arduino's "Export Compiled Binary" and reads its board and
+// version from the sketch's FW_MARKER
+async function readFirmware(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const u32 = (at) => new DataView(bytes.buffer).getUint32(at, true);
+  if (bytes.length < 256 || bytes[0] !== 0xE9) throw new Error("that isn't an ESP32 firmware file");
+  // The app description (magic ABCD5432) follows the first segment header; the
+  // boot loader and the "merged" file start differently
+  if (u32(32) !== 0xABCD5432) throw new Error('choose heart_link_amoled.ino.bin, not the bootloader, partitions or merged file');
+  if (bytes[12] !== 9 || bytes[13] !== 0) throw new Error('this firmware is not for an ESP32-S3');
+  const text = new TextDecoder('latin1').decode(bytes);
+  const m = /HLFW:([a-z0-9_-]{1,15}):([0-9A-Za-z._+-]{1,15}):/.exec(text);
+  if (!m) throw new Error('no Heart Link marker in it: is it built from a sketch with remote updates (2.4.0 or later)?');
+  if (bytes.length > FW_MAX_SIZE) throw new Error(`it's ${(bytes.length / 1048576).toFixed(2)} MB: too big for the device's update space (3 MB)`);
+  const sha256 = HL.bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
+  return { bytes, board: m[1], version: m[2], size: bytes.length, sha256 };
+}
+
+function openUpdate(group) {
+  state.update = { group, fw: null };
+  $('#updateGroupName').textContent = group.name;
+  $('#updateFile').value = '';
+  $('#updateInfo').replaceChildren();
+  $('#updatePush').disabled = true;
+  renderUpdateDevices();
+  $('#updateDialog').showModal();
+}
+
+function renderUpdateDevices() {
+  const { group, fw } = state.update;
+  const rows = group.members.map((id) => {
+    const d = state.devices.get(id) || { id, name: id };
+    const s = state.status.get(id);
+    const board = s?.board || d.board;
+    let what;
+    if (!s?.fw) what = 'Not connected yet: updates once it connects with 2.4.0 or later';
+    else if (compareVersions(s.fw, FW_FIRST_REMOTE) < 0) what = `On ${s.fw}: needs one update over USB first`;
+    else if (fw && board && board !== fw.board) what = `On ${s.fw}: a different board, not affected`;
+    else if (fw && s.fw === fw.version) what = `Already on ${s.fw}`;
+    else if (fw) what = `${s.fw} → ${fw.version}${compareVersions(fw.version, s.fw) < 0 ? ' (older!)' : ''}${s.online ? '' : ', when it next connects'}`;
+    else what = `On ${s.fw}`;
+    return h('li', {}, h('strong', {}, d.name), ' · ', what);
+  });
+  $('#updateDevices').replaceChildren(...rows);
+}
+
+async function chooseFirmware() {
+  const file = $('#updateFile').files[0];
+  state.update.fw = null;
+  $('#updatePush').disabled = true;
+  if (!file) return;
+  try {
+    const fw = await readFirmware(file);
+    state.update.fw = fw;
+    const same = offersFor(state.update.group.gid).find(([b, o]) => b === fw.board && o.sha256 === fw.sha256);
+    $('#updateInfo').replaceChildren(h('p', {},
+      h('strong', {}, `${boardName(fw.board)} firmware ${fw.version}`),
+      ` · ${(fw.size / 1048576).toFixed(2)} MB · SHA-256 `, h('span', { class: 'mono' }, fw.sha256.slice(0, 16) + '…')),
+      ...(same ? [h('p', { class: 'warn' }, 'This exact file is already offered to this group.')] : []));
+    $('#updatePush').disabled = false;
+  } catch (e) {
+    $('#updateInfo').replaceChildren(h('p', { class: 'warn' }, 'Can’t use this file: ' + e.message));
+  }
+  renderUpdateDevices();
+}
+
+async function pushUpdate() {
+  const { group: g, fw } = state.update;
+  if (!fw) return;
+  $('#updatePush').disabled = true;
+  const t = fwTopics(g.gid, fw.board);
+  try {
+    $('#updateInfo').append(h('p', {}, 'Sending the file to the server…'));
+    // The file first, so it's there by the time a device sees the offer
+    await publishRetained(t.image, fw.bytes);
+    const offer = { v: 1, id: randomHex(8), version: fw.version, board: fw.board, size: fw.size, sha256: fw.sha256,
+      at: new Date().toISOString() };
+    await publishRetained(t.offer, JSON.stringify(offer));
+    log(`Offered firmware ${fw.version} to the ${boardName(fw.board)} devices in "${g.name}"`);
+    toast('Update sent. Devices show their progress in the Firmware column.');
+    $('#updateDialog').close();
+  } catch (e) {
+    toast('Could not send the update: ' + e.message, true);
+    $('#updatePush').disabled = false;
+  }
+}
+
+async function clearOffer(gid, board) {
+  const t = fwTopics(gid, board);
+  await publishRetained(t.offer, '');
+  await publishRetained(t.image, '');
+}
+
+async function withdrawOffer(g, board) {
+  const o = state.offers.get(`${g.gid}/${board}`);
+  if (!await confirmAction(`Stop offering ${o?.version || 'the update'}?`,
+    'Devices that haven’t updated yet won’t. Devices that already did keep the new version. ' +
+    'This also frees the space the file takes on the server.', 'Stop offering')) return;
+  try {
+    await clearOffer(g.gid, board);
+    log(`Stopped offering firmware ${o?.version || ''} in "${g.name}"`);
+  } catch (e) { toast('Could not stop it: ' + e.message, true); }
 }
 
 // ---------------------------------------------------------------- USB device link (Web Serial)
@@ -853,6 +1006,8 @@ $('#clearLogBtn').addEventListener('click', () => $('#log').replaceChildren());
 $('#inviteAddBtn').addEventListener('click', () => $('#inviteRows').append(inviteRow()));
 $('#inviteForm').addEventListener('submit', (e) => { e.preventDefault(); createInvites(); });
 $('#giftPrint').addEventListener('click', () => window.print());
+$('#updateFile').addEventListener('change', chooseFirmware);
+$('#updateForm').addEventListener('submit', (e) => { e.preventDefault(); pushUpdate(); });
 setInterval(() => state.connected && render(), 30000); // keep "seen x min ago" fresh
 
 start();

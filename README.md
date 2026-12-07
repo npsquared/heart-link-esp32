@@ -135,6 +135,26 @@ On an AMOLED, a picture that stays the same for hours can leave a faint ghost ("
 sketch uses a black background, dims and then turns off the screen when nothing's happening, and moves
 everything by a pixel or two every minute.
 
+### Updating devices remotely
+
+Devices in other homes can be updated from the admin panel, with no USB cable. The new firmware goes through your
+own server, over the same encrypted connection the hearts use.
+
+1. In the sketch, raise `FW_VERSION_TEXT` (for example from `2.4.0` to `2.4.1`).
+2. In the Arduino IDE, choose **Sketch → Export Compiled Binary**. The file you need is
+   `heart_link_amoled.ino.bin`, in the sketch's `build` folder (not `bootloader`, `partitions` or `merged`).
+3. In the admin panel, choose **Update firmware** on a group, pick that file and choose **Send update**.
+
+Each device downloads it (its screen says **Updating**, with a percentage), checks it, installs it and restarts.
+The **Firmware** column shows each device's version and how its update is going. A device that's off updates when
+it next connects. If the new version can't reach the server within 10 minutes, or keeps crashing, the device goes
+back to the version it had and the panel says so. Wi-Fi networks, the group, the login and unread hearts are kept.
+When every device has updated, **Stop offering** frees the space the file takes on the server.
+
+Only devices already running 2.4.0 or later can update this way: each device needs one upload over USB first. The
+Partition Scheme stays **16M Flash (3MB APP/9.9MB FATFS)**, which already has room for two copies of the firmware,
+so that upload keeps all the device's settings. Don't turn on **Erase All Flash Before Sketch Upload**.
+
 ### Battery life
 
 The board runs from a single-cell LiPo battery. Its biggest drain is the radio, listening for nearby devices all
