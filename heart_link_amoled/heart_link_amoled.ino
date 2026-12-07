@@ -17,6 +17,9 @@
 // mode): no router or internet needed. Far apart, for example in two homes,
 // they go through your own message server over the internet.
 //
+// Once it runs this version, it can be updated from the admin panel through
+// your server ("Update firmware"), wherever it is: see "Firmware updates".
+//
 // Set it up with the admin panel (heart_link_server/admin-panel.ps1): it gives
 // the device its name, its group and its server login over USB. Nothing
 // personal is compiled into the sketch, so the same sketch works for every
@@ -41,6 +44,8 @@
 #include "mbedtls/base64.h"
 #include "esp_mac.h"
 #include "mbedtls/gcm.h"     // decrypting invite settings
+#include "mbedtls/sha256.h"  // checking firmware updates
+#include "esp_ota_ops.h"     // installing firmware updates
 #include "qrcodegen.h"      // the Wi-Fi QR code (in this folder; Project Nayuki, MIT licence)
 #include <ESP_I2S.h>    // comes with the ESP32 boards package
 #include "es8311.h"     // the audio chip's driver, from Espressif (in this folder)
@@ -98,7 +103,12 @@ uint8_t touchAddr = 0;
 // Types for the LINK section further down. They're up here because the
 // Arduino IDE declares every function near the top of the sketch, and those
 // declarations need these types to exist already.
-const char *FW_VERSION = "2.2.0";
+#define FW_VERSION_TEXT "2.4.0"   // raise this for every update you push from the admin panel
+const char *FW_VERSION = FW_VERSION_TEXT;
+// The admin panel reads which board and version a firmware file is for from
+// this marker, and a device only installs a file that carries the marker for
+// its own board and the version it was offered.
+const char FW_MARKER[] = "HLFW:amoled:" FW_VERSION_TEXT ":";
 
 // Your server, for devices set up with an invite code instead of over USB.
 // setup-server.ps1 writes heartlink_server.h (ignored by git); without it,
@@ -194,6 +204,32 @@ enum SendState { SEND_IDLE, SEND_PENDING, SEND_DELIVERED, SEND_PARTIAL, SEND_FAI
 // Why a connection to the server failed (see serverProblem())
 enum ServerProblem : uint8_t { PROBLEM_NONE, PROBLEM_NAME, PROBLEM_NO_ANSWER, PROBLEM_CLOSED, PROBLEM_SECURE,
                                PROBLEM_CERT, PROBLEM_LOGIN, PROBLEM_REFUSED };
+
+// A firmware update offered by the admin panel
+// (heartlink/v2/<group>/admin/update/<board>; see "Firmware updates" below)
+struct UpdateOffer {
+  char id[17];          // new for every push
+  char version[16];
+  uint32_t size;        // bytes; 0 = the offer was withdrawn
+  uint8_t sha[32];      // SHA-256 of the whole file
+};
+
+// Kept in flash while a freshly installed version proves it works
+struct UpdateTrial {
+  char id[17];
+  char version[16];     // the new version
+  char from[16];        // the version it replaced
+  char prev[17];        // the flash partition to go back to
+  uint8_t boots;        // times the new version has started without proving itself
+};
+
+enum UpdateState : uint8_t { UPD_IDLE, UPD_WANTED, UPD_DOWNLOADING, UPD_READY, UPD_FAILED };
+
+// The Arduino core marks newly installed firmware as good as soon as it
+// starts. Saying "later" here leaves that to updateConfirm(), once the new
+// firmware has reached the server. (Declared here, before any function, so it
+// keeps the C name the core looks for.)
+extern "C" bool verifyRollbackLater();
 
 // ==== LINK TYPES END ====
 
@@ -832,13 +868,14 @@ void drawScene(float value, bool) {
   int group = demo == 10 || demo == 11 ? demo : 0;
   if (group) demo = 0;   // otherwise just like 0
   v.now = 10000;
-  v.mode = demo == 4 ? MODE_UNSET : demo == 5 ? MODE_SETUP : demo == 6 || demo == 7 ? MODE_ENROLL : MODE_RUN;
+  v.mode = demo == 4 ? MODE_UNSET : demo == 5 ? MODE_SETUP : demo == 6 || demo == 7 || demo == 12 ? MODE_ENROLL : MODE_RUN;
   static uint8_t qr[45 * 45];
   v.qrSize = previewQr("WIFI:T:WPA;S:HeartLink-2B4C;P:40718823;;", qr);
   v.qr = qr;
   v.inviteSetup = true;
-  v.enrollHeading = demo == 7 ? "Can't connect" : "Code not found";
-  v.enrollDetail = demo == 7 ? "Server name not found:\nyourname.duckdns.org\nTrying again."
+  v.enrollHeading = demo == 12 ? "Updating" : demo == 7 ? "Can't connect" : "Code not found";
+  v.enrollDetail = demo == 12 ? "Version 2.4.1\n40%\nPlease keep me switched on."
+                 : demo == 7 ? "Server name not found:\nyourname.duckdns.org\nTrying again."
                              : "Check the invite code: hold BOOT 5 s to enter it again.";
   v.deviceId = "hl3c84271a2b4c";
   v.apName = "HeartLink-2B4C";
@@ -940,9 +977,10 @@ char inviteCode[16] = "";          // an invite code entered on the setup page, 
 uint32_t nextCounter = 1, counterLimit = 0;
 
 volatile bool mqttConnected = false;
+volatile bool announceNow = false;     // (re)connected: publish our status
 esp_mqtt_client_handle_t mqtt = nullptr;
 char myMsgTopic[64], myStatusTopic[64], groupMsgTopic[64], groupStatusTopic[64];
-char statusOnline[200], statusOffline[200];
+char statusOnline[256], statusOffline[200];
 volatile bool portalActive = false;   // Wi-Fi setup page open (see PORTAL)
 WiFiMulti wifiMulti;
 
@@ -1382,6 +1420,280 @@ bool parseDeviceId(const char *id, size_t len, uint8_t *mac) {
   return parseHex(hex, mac, 6);
 }
 
+// ---- Firmware updates over the internet ---------------------------------------
+// The admin panel pushes new firmware to a group through your server, so
+// devices in other homes can be updated without a USB cable:
+//   heartlink/v2/<group>/admin/update/<board>    the offer (retained):
+//       {"v":1,"id":…,"version":"2.4.1","board":"amoled","size":…,"sha256":…}
+//   heartlink/v2/<group>/admin/firmware/<board>  the firmware file itself (retained)
+// Only the admin account can publish there, over the same encrypted
+// connection to the server whose certificate the device already checks. A
+// device fetches the file only when it's offered a version it isn't running,
+// writes it to the spare half of its flash as it arrives, and installs it only
+// if its SHA-256 matches the offer, it carries this board's marker (FW_MARKER)
+// for that version, and the boot loader accepts it. Settings (Wi-Fi, group,
+// login, unread hearts) are in a separate part of flash and aren't touched.
+//
+// The new version then has to prove itself: reach the server within
+// UPDATE_PROVE_MS, and not restart more than UPDATE_MAX_BOOTS times before it
+// does. Otherwise the device goes back to the version it had, and doesn't
+// take that offer again (the panel can push it again as a new offer).
+
+const unsigned long UPDATE_PROVE_MS = 10 * 60000UL;
+const int UPDATE_MAX_BOOTS = 3;
+const int UPDATE_MAX_TRIES = 5;   // downloads of one offer per start-up
+
+char updateOfferTopic[80], updateImageTopic[80];
+QueueHandle_t updateOffers = nullptr;   // MQTT task -> loop(): the latest offer
+volatile UpdateState updState = UPD_IDLE;
+UpdateOffer updWant;                     // the offer being fetched (set by loop() before UPD_WANTED)
+volatile int updPercent = 0;
+char updError[40] = "";                  // why the last download failed (MQTT task, before UPD_FAILED)
+char updNote[64] = "";                   // what the status message says about updates
+bool updNoteChanged = false;
+bool updProving = false;                 // running a new version that hasn't proved itself yet
+UpdateTrial updTrial;
+int updTries = 0;
+char updTriedId[17] = "";
+unsigned long updWantedMs = 0, updReadyMs = 0;
+
+// The download itself; only touched in the MQTT task
+esp_ota_handle_t updHandle = 0;
+const esp_partition_t *updPartition = nullptr;
+mbedtls_sha256_context updSha;
+uint32_t updReceived = 0;
+bool updReceiving = false;
+char updMarker[48];   // "HLFW:amoled:<version>:"
+int updMarkerLen = 0, updMarkerAt = 0;
+bool updMarkerFound = false;
+
+bool verifyRollbackLater() { return true; }
+
+void setUpdateNote(const char *fmt, ...) {
+  char note[sizeof updNote];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(note, sizeof note, fmt, args);
+  va_end(args);
+  if (strcmp(note, updNote) == 0) return;
+  copyText(updNote, sizeof updNote, note);
+  updNoteChanged = true;
+  Serial.printf("Update: %s\n", note);
+}
+
+// Call first thing in setup(): checks on a version that was just installed
+void updateBootCheck() {
+  prefs.begin("heartlink", false);
+  bool trying = prefs.getBytesLength("otatry") == sizeof updTrial &&
+                prefs.getBytes("otatry", &updTrial, sizeof updTrial) == sizeof updTrial;
+  if (!trying) {
+    prefs.end();
+    return;
+  }
+  const esp_partition_t *running = esp_ota_get_running_partition();
+  if (strcmp(running->label, updTrial.prev) == 0) {
+    // Back on the old version: the new one crashed, hung or never reached the server
+    prefs.putString("otabad", updTrial.id);
+    prefs.remove("otatry");
+    prefs.end();
+    setUpdateNote("%s didn't work: back on %s", updTrial.version, FW_VERSION);
+    return;
+  }
+  updTrial.boots++;
+  if (updTrial.boots > UPDATE_MAX_BOOTS) {
+    prefs.putBytes("otatry", &updTrial, sizeof updTrial);
+    prefs.end();
+    const esp_partition_t *prev = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, updTrial.prev);
+    Serial.printf("Update: %s keeps restarting; going back to %s\n", updTrial.version, updTrial.from);
+    if (prev && esp_ota_set_boot_partition(prev) == ESP_OK) esp_restart();
+    return;   // can't go back: carry on with this one
+  }
+  prefs.putBytes("otatry", &updTrial, sizeof updTrial);
+  prefs.end();
+  updProving = true;
+  Serial.printf("Update: running %s (was %s); it must reach the server to stay\n", updTrial.version, updTrial.from);
+}
+
+void updateGoBack(const char *why) {
+  const esp_partition_t *prev = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, updTrial.prev);
+  Serial.printf("Update: %s %s; going back to %s\n", updTrial.version, why, updTrial.from);
+  updProving = false;
+  if (prev && esp_ota_set_boot_partition(prev) == ESP_OK) {
+    delay(200);
+    esp_restart();
+  }
+}
+
+// The new version works: keep it
+void updateConfirm() {
+  updProving = false;
+  esp_ota_mark_app_valid_cancel_rollback();   // for the boot loader, when it checks too
+  prefs.begin("heartlink", false);
+  prefs.putString("otaok", updTrial.id);
+  prefs.remove("otatry");
+  prefs.end();
+  setUpdateNote("Updated from %s", updTrial.from);
+}
+
+// MQTT task: an offer arrived (or was withdrawn: empty)
+void updateOfferReceived(const char *data, int len) {
+  UpdateOffer o = {};
+  if (len > 0) {
+    JsonDocument doc;
+    if (deserializeJson(doc, data, len)) return;
+    const char *sha = doc["sha256"] | "";
+    if ((doc["v"] | 0) != 1 || strcmp(doc["board"] | "", BOARD) != 0 || !parseHex(sha, o.sha, 32)) return;
+    copyText(o.id, sizeof o.id, doc["id"] | "");
+    copyText(o.version, sizeof o.version, doc["version"] | "");
+    o.size = doc["size"] | 0;
+    if (!o.id[0] || !o.version[0] || o.size == 0) return;
+  }
+  if (updateOffers) xQueueOverwrite(updateOffers, &o);
+}
+
+void updateFail(const char *why) {
+  if (updReceiving) esp_ota_abort(updHandle);
+  updReceiving = false;
+  copyText(updError, sizeof updError, why);
+  updState = UPD_FAILED;
+}
+
+// MQTT task: a piece of the firmware file. The file arrives in pieces of
+// about 4 KB, each written to flash straight away, so it needs no memory.
+void updateImageChunk(esp_mqtt_event_handle_t e) {
+  if (e->current_data_offset == 0) {
+    if (updState != UPD_WANTED) return;   // not asked for (or already done)
+    if ((uint32_t)e->total_data_len != updWant.size) return updateFail("file isn't the one offered");
+    updPartition = esp_ota_get_next_update_partition(nullptr);
+    if (!updPartition || updPartition->size < updWant.size) return updateFail("too big for this device");
+    if (esp_ota_begin(updPartition, OTA_WITH_SEQUENTIAL_WRITES, &updHandle) != ESP_OK) return updateFail("couldn't start");
+    mbedtls_sha256_init(&updSha);
+    mbedtls_sha256_starts(&updSha, 0);
+    // FW_MARKER without its version, then the version offered
+    const char *afterBoard = strchr(FW_MARKER + 5, ':');
+    int prefix = afterBoard - FW_MARKER + 1;
+    snprintf(updMarker, sizeof updMarker, "%.*s%s:", prefix, FW_MARKER, updWant.version);
+    updMarkerLen = strlen(updMarker);
+    updMarkerAt = 0;
+    updMarkerFound = false;
+    updReceived = 0;
+    updReceiving = true;
+    updPercent = 0;
+    updState = UPD_DOWNLOADING;
+  }
+  if (!updReceiving) return;
+  if ((uint32_t)e->current_data_offset != updReceived) return updateFail("a piece went missing");
+  const uint8_t *d = (const uint8_t *)e->data;
+  if (esp_ota_write(updHandle, d, e->data_len) != ESP_OK) return updateFail("couldn't write to flash");
+  mbedtls_sha256_update(&updSha, d, e->data_len);
+  for (int i = 0; i < e->data_len && !updMarkerFound; i++) {
+    if (d[i] == (uint8_t)updMarker[updMarkerAt]) {
+      if (++updMarkerAt == updMarkerLen) updMarkerFound = true;
+    } else {
+      updMarkerAt = d[i] == (uint8_t)updMarker[0] ? 1 : 0;
+    }
+  }
+  updReceived += e->data_len;
+  updPercent = (int)((uint64_t)updReceived * 100 / updWant.size);
+  if (updReceived < updWant.size) return;
+
+  uint8_t sha[32];
+  mbedtls_sha256_finish(&updSha, sha);
+  mbedtls_sha256_free(&updSha);
+  if (memcmp(sha, updWant.sha, 32) != 0) return updateFail("checksum doesn't match");
+  if (!updMarkerFound) return updateFail("not for this board or version");
+  updReceiving = false;
+  if (esp_ota_end(updHandle) != ESP_OK) {   // checks the file is a valid ESP32 program
+    copyText(updError, sizeof updError, "not a valid program");
+    updState = UPD_FAILED;
+    return;
+  }
+  updState = UPD_READY;
+}
+
+// MQTT task: the connection dropped
+void updateConnectionLost() {
+  if (updReceiving || updState == UPD_WANTED) updateFail("lost the connection");
+}
+
+// Call every loop()
+void updatePoll(unsigned long now) {
+  if (!mqtt) return;
+  if (updProving) {
+    if (mqttConnected) updateConfirm();
+    else if (now > UPDATE_PROVE_MS) updateGoBack("didn't reach the server");
+  }
+
+  UpdateOffer o;
+  if (updateOffers && updState == UPD_IDLE && xQueueReceive(updateOffers, &o, 0)) {
+    String bad, ok;
+    prefs.begin("heartlink", true);
+    bad = prefs.getString("otabad", "");
+    ok = prefs.getString("otaok", "");
+    prefs.end();
+    if (strcmp(o.id, updTriedId) != 0) {
+      copyText(updTriedId, sizeof updTriedId, o.id);
+      updTries = 0;
+    }
+    if (o.size == 0 || strcmp(o.version, FW_VERSION) == 0 || ok == o.id) {
+      // nothing to do
+    } else if (bad == o.id) {
+      setUpdateNote("Not taking %s again: it didn't work", o.version);
+    } else if (updTries >= UPDATE_MAX_TRIES) {
+      setUpdateNote("Gave up on %s: %s", o.version, updError);
+    } else {
+      updTries++;
+      updWant = o;
+      updState = UPD_WANTED;
+      updWantedMs = now;
+      esp_mqtt_client_subscribe_single(mqtt, updateImageTopic, 1);
+      setUpdateNote("Downloading %s", o.version);
+    }
+  }
+
+  if (updState == UPD_WANTED && now - updWantedMs > 120000) updateFail("the file isn't on the server");
+
+  static int lastPercent = -1;
+  if (updState == UPD_DOWNLOADING && updPercent / 10 != lastPercent / 10) {
+    lastPercent = updPercent;
+    char text[40];
+    snprintf(text, sizeof text, "Downloading %s: %d%%", updWant.version, updPercent);
+    copyText(updNote, sizeof updNote, text);   // progress: shown in the panel, not the log
+    updNoteChanged = true;
+  }
+  if (updState == UPD_FAILED) {
+    esp_mqtt_client_unsubscribe(mqtt, updateImageTopic);
+    setUpdateNote("Update to %s failed: %s", updWant.version, updError);
+    lastPercent = -1;
+    updState = UPD_IDLE;   // tried again when the offer next arrives (after reconnecting)
+  } else if (updState == UPD_READY && !updReadyMs) {
+    UpdateTrial t = {};
+    copyText(t.id, sizeof t.id, updWant.id);
+    copyText(t.version, sizeof t.version, updWant.version);
+    copyText(t.from, sizeof t.from, FW_VERSION);
+    copyText(t.prev, sizeof t.prev, esp_ota_get_running_partition()->label);
+    prefs.begin("heartlink", false);
+    prefs.putBytes("otatry", &t, sizeof t);
+    prefs.end();
+    if (esp_ota_set_boot_partition(updPartition) != ESP_OK) {
+      prefs.begin("heartlink", false);
+      prefs.remove("otatry");
+      prefs.end();
+      copyText(updError, sizeof updError, "couldn't switch to it");
+      updState = UPD_FAILED;
+      return;
+    }
+    setUpdateNote("Installed %s, restarting", updWant.version);
+    updReadyMs = now ? now : 1;
+  }
+  // Restart a moment later, so the status above reaches the server
+  if (updReadyMs && now - updReadyMs > 2000) esp_restart();
+}
+
+bool updating() {
+  return updState == UPD_DOWNLOADING || updState == UPD_READY;
+}
+
 // Runs in the MQTT client's task
 // Why a connection to the server failed, from esp-mqtt's error event
 ServerProblem serverProblem(esp_mqtt_event_handle_t e) {
@@ -1451,12 +1763,25 @@ void onMqttEvent(void *, esp_event_base_t, int32_t id, void *data) {
     mqttConnected = true;
     esp_mqtt_client_subscribe_single(mqtt, groupMsgTopic, 1);
     esp_mqtt_client_subscribe_single(mqtt, groupStatusTopic, 1);
-    esp_mqtt_client_publish(mqtt, myStatusTopic, statusOnline, 0, 1, 1);
+    esp_mqtt_client_subscribe_single(mqtt, updateOfferTopic, 1);
+    announceNow = true;   // loop() publishes our status
     Serial.println("Internet: connected to the server");
   } else if (id == MQTT_EVENT_DISCONNECTED) {
     if (mqttConnected) Serial.println("Internet: lost the server");
     mqttConnected = false;
+    updateConnectionLost();
   } else if (id == MQTT_EVENT_DATA) {
+    // A big message (a firmware file) arrives in pieces; only the first names its topic
+    static bool inImage = false;
+    if (e->current_data_offset == 0) {
+      inImage = e->topic_len == (int)strlen(updateImageTopic) && memcmp(e->topic, updateImageTopic, e->topic_len) == 0;
+    }
+    if (inImage) return updateImageChunk(e);
+    if (e->current_data_offset != 0) return;
+    if (e->topic_len == (int)strlen(updateOfferTopic) && memcmp(e->topic, updateOfferTopic, e->topic_len) == 0) {
+      if (e->data_len == e->total_data_len) updateOfferReceived(e->data, e->data_len);
+      return;
+    }
     // heartlink/v2/<group>/<device>/<msg|status>
     size_t prefixLen = strlen(groupMsgTopic) - strlen("+/msg");
     if (e->topic_len <= (int)prefixLen || strncmp(e->topic, groupMsgTopic, prefixLen) != 0) return;
@@ -1592,20 +1917,34 @@ void wifiTask(void *) {
   }
 }
 
-void internetBegin() {
-  snprintf(myMsgTopic, sizeof myMsgTopic, "heartlink/v2/%s/%s/msg", cfg.group, cfg.user);
-  snprintf(myStatusTopic, sizeof myStatusTopic, "heartlink/v2/%s/%s/status", cfg.group, cfg.user);
-  snprintf(groupMsgTopic, sizeof groupMsgTopic, "heartlink/v2/%s/+/msg", cfg.group);
-  snprintf(groupStatusTopic, sizeof groupStatusTopic, "heartlink/v2/%s/+/status", cfg.group);
+// Our "online" status, with any news about firmware updates
+void buildStatus() {
   JsonDocument doc;
   doc["online"] = true;
   doc["id"] = myId;      // our login may not be our device id (devices set up with an invite)
   doc["name"] = cfg.name;
   doc["board"] = BOARD;
   doc["fw"] = FW_VERSION;
+  if (updNote[0]) doc["update"] = updNote;
   serializeJson(doc, statusOnline, sizeof statusOnline);
-  doc["online"] = false;
+}
+
+void internetBegin() {
+  snprintf(myMsgTopic, sizeof myMsgTopic, "heartlink/v2/%s/%s/msg", cfg.group, cfg.user);
+  snprintf(myStatusTopic, sizeof myStatusTopic, "heartlink/v2/%s/%s/status", cfg.group, cfg.user);
+  snprintf(groupMsgTopic, sizeof groupMsgTopic, "heartlink/v2/%s/+/msg", cfg.group);
+  snprintf(groupStatusTopic, sizeof groupStatusTopic, "heartlink/v2/%s/+/status", cfg.group);
+  JsonDocument doc;
+  doc["online"] = false;   // what the server says for us if we vanish
+  doc["id"] = myId;
+  doc["name"] = cfg.name;
+  doc["board"] = BOARD;
+  doc["fw"] = FW_VERSION;
   serializeJson(doc, statusOffline, sizeof statusOffline);
+  snprintf(updateOfferTopic, sizeof updateOfferTopic, "heartlink/v2/%s/admin/update/%s", cfg.group, BOARD);
+  snprintf(updateImageTopic, sizeof updateImageTopic, "heartlink/v2/%s/admin/firmware/%s", cfg.group, BOARD);
+  updateOffers = xQueueCreate(1, sizeof(UpdateOffer));
+  buildStatus();
 
   esp_mqtt_client_config_t mc = {};
   mc.broker.address.hostname = cfg.host;
@@ -1620,6 +1959,7 @@ void internetBegin() {
   mc.credentials.username = cfg.user;
   mc.credentials.authentication.password = cfg.pass;
   mc.session.keepalive = 30;
+  mc.buffer.size = 4096;   // a firmware file arrives in pieces this big
   // If this device vanishes, the server tells the others it's offline
   mc.session.last_will.topic = myStatusTopic;
   mc.session.last_will.msg = statusOffline;
@@ -1702,8 +2042,15 @@ bool linkUpdate(unsigned long now) {
   // old connection drops (say, leaving home for a phone hotspot), the server
   // may record "offline" after the new connection said "online". Saying
   // "online" again every 30 s puts that right.
+  // Also straight away on connecting, and when there's news about an update.
   static unsigned long lastAnnounce = 0;
-  if (mqtt && mqttConnected && now - lastAnnounce >= ANNOUNCE_EVERY_MS) {
+  if (updNoteChanged) {
+    updNoteChanged = false;
+    buildStatus();
+    announceNow = true;
+  }
+  if (mqtt && mqttConnected && (announceNow || now - lastAnnounce >= ANNOUNCE_EVERY_MS)) {
+    announceNow = false;
     lastAnnounce = now;
     esp_mqtt_client_enqueue(mqtt, myStatusTopic, statusOnline, strlen(statusOnline), 1, 1, true);
   }
@@ -1857,6 +2204,7 @@ bool enrollBegin() {
   mc.credentials.authentication.password = HL_ENROLL_PASS;
   mc.buffer.size = sizeof enrollBuf;   // the settings arrive in one piece (the default is 1 KB)
   mc.session.keepalive = 30;
+  mc.buffer.size = 4096;   // a firmware file arrives in pieces this big
   enrollMqtt = esp_mqtt_client_init(&mc);
   if (!enrollMqtt) return false;
   esp_mqtt_client_register_event(enrollMqtt, MQTT_EVENT_ANY, onEnrollEvent, nullptr);
@@ -2723,6 +3071,7 @@ void setup() {
   setCpuFrequencyMhz(CPU_MHZ);
   Serial.setRxBufferSize(8192);   // room for the settings the admin panel sends
   Serial.begin(115200);
+  updateBootCheck();   // first: a just-installed version that keeps crashing goes back to the old one
   pinMode(BOOT_BTN, INPUT_PULLUP);
 
   Wire.begin(I2C_SDA, I2C_SCL);
@@ -2777,6 +3126,7 @@ void loop() {
     playChime();
   }
 
+  updatePoll(now);   // firmware updates from the admin panel
   imuUpdate();   // which way is up
 
   // A tap on the heart (finger going down) sends a heart. Touches elsewhere,
@@ -2880,6 +3230,14 @@ void loop() {
   v.qrSize = qrSize;
   v.inviteSetup = !cfg.ok;
   enrollText(now, v.enrollHeading, v.enrollDetail);
+  char updateText[64];
+  if (cfg.ok && !portalActive && updating()) {   // a firmware update is on its way in
+    v.mode = MODE_ENROLL;
+    v.enrollHeading = "Updating";
+    if (updState == UPD_READY) snprintf(updateText, sizeof updateText, "Version %s\nRestarting...", updWant.version);
+    else snprintf(updateText, sizeof updateText, "Version %s\n%d%%\nPlease keep me switched on.", updWant.version, (int)updPercent);
+    v.enrollDetail = updateText;
+  }
   LinkSummary group = linkSummary(now);
   v.link = linkStatus(now);
   v.others = group.total;
