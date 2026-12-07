@@ -215,6 +215,9 @@ const uint16_t COL_GOOD    = RGB565(60, 220, 110);  // green
 const uint16_t COL_BAD     = RGB565(255, 110, 70);  // orange
 const uint16_t COL_PLAIN   = RGB565(200, 200, 210); // light grey: top bar text
 const uint16_t COL_FAINT   = RGB565(55, 55, 65);    // dark grey: unlit Wi-Fi bars
+const uint16_t COL_BATT        = RGB565(80, 80, 95);   // the battery's level, dark so its number shows
+const uint16_t COL_BATT_CHARGE = RGB565(20, 120, 55);  // ... while charging (dark green)
+const uint16_t COL_BATT_LOW    = RGB565(120, 35, 20);  // ... when low (dark orange)
 const uint8_t HEART_RGB[3] = {230, 20, 40};    // red
 const uint8_t FLASH_RGB[3] = {255, 170, 190};  // the light pink it flashes to when you send
 
@@ -594,43 +597,45 @@ void drawMutedIcon(int x, int y) {
   }
 }
 
-// The right side of the top bar: the battery (or "USB") and the muted
-// speaker. Returns where its left end is.
+// The right side of the top bar: the battery with its level written inside
+// (or "USB"), and the muted speaker before it. Returns where its left end is.
 int drawTopBarRight(const View &v, int right, int y) {
-  if (!v.hasPower) {
-    if (!v.muted) return right;
-    drawMutedIcon(right - 20, y);
-    return right - 20;
+  int left = right;
+  if (v.hasPower && v.battery < 0) {   // no battery: running from USB
+    left -= textWidth("USB", 2);
+    drawText("USB", left, y + 1, 2, COL_DIMTEXT);
+  } else if (v.hasPower) {
+    // The battery: an outline with a nub, filled to its level, the number on top
+    int pctValue = v.battery > 100 ? 100 : v.battery;
+    bool low = v.battery <= 20 && !v.charging;
+    int bw = 44, bh = 22, bx = right - bw - 3, by = y - 3;
+    uint16_t edge = low ? COL_BAD : COL_PLAIN;
+    uint16_t level = v.charging ? COL_BATT_CHARGE : low ? COL_BATT_LOW : COL_BATT;
+    gfx->drawRoundRect(bx, by, bw, bh, 4, edge);
+    gfx->fillRoundRect(bx + bw, by + 7, 3, 8, 1, edge);
+    int fill = (bw - 4) * pctValue / 100;
+    if (fill > 0) gfx->fillRoundRect(bx + 2, by + 2, fill, bh - 4, 2, level);
+    char pct[4];
+    snprintf(pct, sizeof pct, "%d", pctValue);
+    drawText(pct, bx + (bw - textWidth(pct, 2)) / 2, by + (bh - 14) / 2, 2, low ? COL_BAD : RGB565(255, 255, 255));
+    left = bx;
+    if (v.charging) {   // a lightning bolt before it
+      int mx = bx - 9, my = by + bh / 2;
+      gfx->fillTriangle(mx + 3, my - 10, mx - 5, my + 1, mx, my + 1, COL_TEXT);
+      gfx->fillTriangle(mx - 3, my + 10, mx + 5, my - 1, mx, my - 1, COL_TEXT);
+      left = bx - 16;
+    }
   }
-  if (v.battery < 0) {   // no battery: running from USB
-    int w = textWidth("USB", 2);
-    drawText("USB", right - w, y + 1, 2, COL_DIMTEXT);
-    if (!v.muted) return right - w;
-    drawMutedIcon(right - w - 28, y);
-    return right - w - 28;
+  if (v.muted) {
+    left -= left == right ? 20 : 28;
+    drawMutedIcon(left, y);
   }
-  // The battery: an outline with a nub, filled to its level
-  int pctValue = v.battery > 100 ? 100 : v.battery;
-  int bw = 28, bh = 16, bx = right - bw - 3, by = y;
-  uint16_t level = v.charging ? COL_GOOD : v.battery <= 20 ? COL_BAD : COL_PLAIN;
-  gfx->drawRoundRect(bx, by, bw, bh, 3, COL_PLAIN);
-  gfx->fillRect(bx + bw, by + 5, 3, 6, COL_PLAIN);
-  int fill = (bw - 4) * pctValue / 100;
-  if (fill > 0) gfx->fillRect(bx + 2, by + 2, fill, bh - 4, level);
-  if (v.charging) {   // a lightning bolt across it
-    int mx = bx + bw / 2;
-    gfx->fillTriangle(mx + 3, by - 1, mx - 5, by + 9, mx, by + 9, COL_TEXT);
-    gfx->fillTriangle(mx - 3, by + bh + 1, mx + 5, by + 7, mx, by + 7, COL_TEXT);
-  }
-  char pct[6];
-  snprintf(pct, sizeof pct, "%d%%", pctValue);
-  int pctX = bx - 6 - textWidth(pct, 2);
-  drawText(pct, pctX, y + 1, 2, v.battery <= 20 && !v.charging ? COL_BAD : COL_PLAIN);
-  if (!v.muted) return pctX;
-  drawMutedIcon(pctX - 28, y);
-  return pctX - 28;
+  return left;
 }
 
+// Top bar, all on one line: the Wi-Fi signal and the first letter of the
+// network's name on the left, whether we can reach the others in the middle,
+// the battery on the right
 void drawTopBar(const View &v) {
   int y = TOPBAR_Y + v.oy;
   int x = TOPBAR_MARGIN + v.ox;
@@ -639,13 +644,34 @@ void drawTopBar(const View &v) {
     int h = 4 + i * 4;
     gfx->fillRect(x + i * 6, y + 16 - h, 4, h, v.wifiName && i < v.wifiBars ? COL_ONLINE : COL_FAINT);
   }
-  if (v.wifiName) {   // the network's name, shortened to fit before the right side
-    char name[36];
-    fitText(v.wifiName, name, sizeof name, rightEnd - 14 - (x + 32), 2);
-    drawText(name, x + 32, y + 1, 2, COL_PLAIN);
-  } else {
-    drawText("No Wi-Fi", x + 32, y + 1, 2, COL_DIMTEXT);
+  int leftEnd = x + 22;
+  if (v.wifiName && v.wifiName[0]) {
+    char first[2] = {v.wifiName[0], 0};
+    drawText(first, x + 30, y + 1, 2, COL_PLAIN);
+    leftEnd = x + 30 + textWidth(first, 2);
   }
+
+  // Can we reach the others? (by name with one other device, by count with more)
+  char status[40];
+  const char *how = v.link == LINK_NEARBY ? "nearby" : "online";
+  if (v.others == 0 || (!v.onlyName && v.link == LINK_NONE)) {
+    snprintf(status, sizeof status, "Searching...");
+  } else if (v.onlyName) {
+    if (v.link == LINK_NONE) snprintf(status, sizeof status, "Looking for %s", v.onlyName);
+    else snprintf(status, sizeof status, "%s %s", v.onlyName, how);
+  } else {
+    snprintf(status, sizeof status, "%d of %d %s", v.link == LINK_NEARBY ? v.nearby : v.reachable, v.others, how);
+  }
+  uint16_t statusColor = v.link == LINK_NEARBY ? COL_GOOD : v.link == LINK_ONLINE ? COL_ONLINE : COL_DIMTEXT;
+  int from = leftEnd + 12, to = rightEnd - 12;   // the room between the two sides
+  char shown[40];
+  fitText(status, shown, sizeof shown, to - from - 16, 2);
+  int w = textWidth(shown, 2) + 16;   // the dot and the text
+  int sx = SCREEN_W / 2 + v.ox - w / 2;   // centred on the screen if there's room, else in the gap
+  if (sx < from) sx = from;
+  if (sx + w > to) sx = to - w;
+  gfx->fillCircle(sx + 5, y + 8, 5, statusColor);
+  drawText(shown, sx + 16, y + 1, 2, statusColor);
 }
 
 void drawView(const View &v) {
@@ -656,24 +682,6 @@ void drawView(const View &v) {
   gfx->fillScreen(COL_BG);
   int cx = SCREEN_W / 2 + v.ox;
   drawTopBar(v);
-
-  // Top: can we reach the others? (by name with one other device, by count with more)
-  char status[40];
-  const char *how = v.link == LINK_NEARBY ? "nearby" : "online";
-  if (v.others == 0) {
-    snprintf(status, sizeof status, "Looking for the others...");
-  } else if (v.onlyName) {
-    if (v.link == LINK_NONE) snprintf(status, sizeof status, "Looking for %s...", v.onlyName);
-    else snprintf(status, sizeof status, "%s %s", v.onlyName, how);
-  } else if (v.link == LINK_NONE) {
-    snprintf(status, sizeof status, "Looking for the others...");
-  } else {
-    snprintf(status, sizeof status, "%d of %d %s", v.link == LINK_NEARBY ? v.nearby : v.reachable, v.others, how);
-  }
-  uint16_t statusColor = v.link == LINK_NEARBY ? COL_GOOD : v.link == LINK_ONLINE ? COL_ONLINE : COL_DIMTEXT;
-  int sx = cx - (textWidth(status, 2) + 16) / 2;
-  gfx->fillCircle(sx + 5, 45 + v.oy, 5, statusColor);
-  drawText(status, sx + 16, 38 + v.oy, 2, statusColor);
 
   if (v.beating && v.showText) drawCentered(MESSAGE, cx, 64 + v.oy, 4, COL_TEXT);
   if (v.beating && v.fromName && v.fromName[0]) {
