@@ -66,7 +66,8 @@ erDiagram
   with the invite code, until the device collects them. The unused code is kept in the client's text description so
   the panel can show the card again; it's replaced once the device joins.
 - On the device, the same facts are stored in flash (`Preferences`, namespace `heartlink`): name, group id and
-  name, key, server address and port, login, the server's CA certificate, up to 6 Wi-Fi networks, and the message
+  name, key, server address and port, login, the server's CA certificate, up to 6 Wi-Fi networks (each with
+  a "phone hotspot" flag), and the message
   counter.
 
 ## 3. System context
@@ -300,10 +301,16 @@ sequenceDiagram
   D->>D: join home Wi-Fi, connect to the server
 ```
 
+On a device that's already set up (BOOT held 5 s), the page instead lists the networks it knows, each with a
+**Remove** button, and a form to add one, with a box to tick for a phone hotspot. **Add** (`POST /save`) and
+**Remove** (`POST /forget`) go back to the list without a restart, so the owner can add home, car hotspot and
+office in one visit; **Done** (`POST /done`) restarts the device, which then joins whichever network is in range.
+The list holds 6; adding a seventh forgets the oldest.
+
 The setup network's password is 8 digits derived from the device id, shown only on the device's own screen, in
 text and as a standard Wi-Fi QR code, `WIFI:T:WPA;S:HeartLink-XXXX;P:<password>;;` (version 1-7, medium error correction, drawn with a quiet zone on a white
-square so phone cameras read it off the dark screen). The page closes after 10 minutes. It never shows saved
-passwords.
+square so phone cameras read it off the dark screen). The page closes 10 minutes after it was last used, and the
+device restarts. It never shows saved passwords.
 
 ## 7. Protocol (version 2)
 
@@ -421,12 +428,25 @@ stateDiagram-v2
   Scan --> NoNetwork: none in range
   NoNetwork --> Scan: after 20 s
   Connected --> Scan: network lost
+  Connected --> Connected: on a hotspot, every 2 min:<br/>everyday network in range? move to it
   NoNetwork: No known network
 ```
 
-`WiFiMulti` joins the strongest stored network. Arduino's built-in auto-reconnect is **off**: it only retries the
-network that disappeared and keeps the driver too busy to scan, so a device couldn't move from home Wi-Fi to a
-hotspot without a restart. While the setup page is open, the Wi-Fi task pauses.
+`wifiTask` scans and ranks the stored networks in range: **everyday** networks first, strongest first, then
+**hotspots** (networks marked as a phone hotspot), strongest first. It tries them in that order (10 s each), joining
+the exact access point it saw. So home, car and office Wi-Fi work with no restart: leaving home drops the home
+network, and the device moves to the phone's hotspot; at the office, it moves on to the office Wi-Fi.
+
+A hotspot is never left by itself, so while the device is on one it scans every 2 minutes, and moves to an
+everyday network seen at -80 dBm or better. (Without this, a phone hotspot still on in your pocket at the office would
+keep the device on mobile data.) If that network won't let it in (say, a changed password), it goes back to the
+hotspot and waits 10 minutes before trying again. Each scan takes a couple of seconds, during which hearts by
+radio may need a retry. Signal strength alone can't make this choice: the phone in your pocket is nearly always
+stronger than the office's access point.
+
+Arduino's built-in auto-reconnect is **off**: it only retries the network that disappeared and keeps the driver
+too busy to scan, so a device couldn't move from home Wi-Fi to a hotspot without a restart. While the setup page
+is open, the Wi-Fi task pauses.
 
 ## 8. Server and admin panel (Windows)
 
