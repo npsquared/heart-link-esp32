@@ -2329,13 +2329,15 @@ void playChime() {
 // ends up sideways or upside down, set IMU_DEBUG to true and open the Serial
 // Monitor. Hold the device upright (top bar at the top) and read "up along
 // screen": y should be near +1 and x near 0.
-//   - x near +1 or -1 instead: set IMU_SWAP_XY to true, then check again.
-//   - y near -1: set IMU_Y_SIGN to -1.
+//   - x near +1 or -1 instead: change IMU_SWAP_XY, then check again.
+//   - y near -1: flip IMU_Y_SIGN (1 <-> -1).
 //   - Then lean the top to the right: x should go below 0. If it goes above
-//     0, set IMU_X_SIGN to -1.
-const bool IMU_SWAP_XY = false;   // the sensor's x runs up the screen
-const int  IMU_X_SIGN  = 1;       // -1: the sensor's x points left
-const int  IMU_Y_SIGN  = 1;       // -1: the sensor's y points down
+//     0, flip IMU_X_SIGN.
+// The values below were found by holding a real board upright (Dec 2026):
+// the sensor sits a quarter turn round from the screen.
+const bool IMU_SWAP_XY = true;    // true: the sensor's x runs up/down the screen, y across it
+const int  IMU_X_SIGN  = -1;      // flips "up along screen" x (right/left)
+const int  IMU_Y_SIGN  = 1;       // flips "up along screen" y (up/down)
 const bool IMU_DEBUG   = false;
 
 const float ACCEL_TRUST = 6;   // how fast the accelerometer corrects the gyro (per second)
