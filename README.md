@@ -171,6 +171,7 @@ the onboard AXP2101 power chip.
 | TCA9554 IO expander: pins 0-2 hold the screen and touch chip in reset until set high | 0x20 |
 | Touch: FT3168 (original board) / CST820 (V2) | 0x38 / 0x15 |
 | AXP2101 power chip: battery level (0xA4), charging state | 0x34 |
+| QMI8658 motion sensor (accelerometer + gyro): keeps the heart upright | 0x6B (or 0x6A) |
 
 Screen: SH8601 (original) or CO5300 (V2) controller, 368×448. The CO5300 needs a column offset of 16.
 Waveshare's own examples and libraries are in their
@@ -188,8 +189,21 @@ tools/preview/preview.sh heart_link_amoled/heart_link_amoled.ino 0 1 2 3 4 5 6 7
 It renders the code between the `==== SCENE START` and `==== SCENE END` markers and expects a
 `drawScene(float value, bool showText)` function there. `PREVIEW` is defined while previewing, and the sketch uses
 each frame's `value` to pick a screen: `0` waiting, `1` just sent, `2` a heart arriving, `3` searching, `4` not set
-up yet, `5` Wi-Fi setup with its QR code, `6` an invite code not found, `7` can't reach the server. Needs `g++`,
-`curl` and Python with Pillow (`pip install pillow`).
+up yet, `5` Wi-Fi setup with its QR code, `6` an invite code not found, `7` can't reach the server, `8` the chime
+just muted, `9` the device held sideways with the heart still swinging round. Needs `g++`, `curl` and Python with
+Pillow (`pip install pillow`).
+
+`tools/preview/turn.sh heart_link_amoled/heart_link_amoled.ino` renders `turn.gif`: a short film of someone
+turning the device while the heart swings round to stay upright. Use it to try out the `SPIN_` and `JELLY_`
+settings at the top of the sketch.
+
+### Keeping the heart upright
+
+The heart turns to stay upright however the device is held, using the QMI8658 motion sensor. The gyro notices a
+turn at once, and the accelerometer (which feels gravity) corrects it, so it also follows when you spin the device
+lying flat on a table. A spring swings the heart round, with a little overshoot and a jelly wobble. If the heart
+ends up sideways or upside down on a board, set `IMU_DEBUG` to `true` and follow what the Serial Monitor says, then
+change `IMU_SWAP_XY`, `IMU_X_SIGN` or `IMU_Y_SIGN`.
 
 ## Troubleshooting
 

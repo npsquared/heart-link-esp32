@@ -5,3 +5,4 @@ secrets.h
 # Preview tool output
 tools/preview/build/
 /preview.png
+/turn.gif
