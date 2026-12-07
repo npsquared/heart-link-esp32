@@ -750,7 +750,8 @@ void saveWifiList() {
   prefs.end();
 }
 
-// Puts a network first in the list (the newest is tried first if several are in range)
+// Puts a network first in the list (or updates it, if it's already there). The
+// list is full at MAX_WIFI: then the oldest network is forgotten.
 void rememberWifi(const char *ssid, const char *pass) {
   WifiNetwork keep[MAX_WIFI];
   int n = 0;
@@ -761,6 +762,15 @@ void rememberWifi(const char *ssid, const char *pass) {
     if (strcmp(cfg.wifi[i].ssid, ssid) != 0) keep[n++] = cfg.wifi[i];
   }
   memcpy(cfg.wifi, keep, sizeof keep);
+  cfg.wifiCount = n;
+  saveWifiList();
+}
+
+void forgetWifi(const char *ssid) {
+  int n = 0;
+  for (int i = 0; i < cfg.wifiCount; i++) {
+    if (strcmp(cfg.wifi[i].ssid, ssid) != 0) cfg.wifi[n++] = cfg.wifi[i];
+  }
   cfg.wifiCount = n;
   saveWifiList();
 }
@@ -1624,9 +1634,12 @@ void enrollText(unsigned long now, const char *&heading, const char *&detail) {
 // shown on its screen, along with a QR code that phones' cameras understand.
 // Joining it on a phone opens a page to choose the home Wi-Fi network and
 // enter its password; a device that isn't set up yet also asks for its invite
-// code (from the admin panel).
+// code (from the admin panel). A device that is set up lists the networks it
+// knows (up to MAX_WIFI): its owner can add several and remove old ones, then
+// taps Done, and the device restarts and joins whichever is in range.
 // It opens by itself when a device knows no Wi-Fi network yet (or isn't set
-// up), and when BOOT is held for 5 seconds. It closes after 10 minutes.
+// up), and when BOOT is held for 5 seconds. It closes 10 minutes after it was
+// last used, and the device restarts.
 
 WebServer *web = nullptr;
 DNSServer *dns = nullptr;
@@ -1634,6 +1647,7 @@ char apName[20] = "";
 char apPass[9] = "";
 unsigned long portalUntil = 0;
 const unsigned long PORTAL_OPEN_MS = 10UL * 60 * 1000;
+String portalNote;            // shown once at the top of the next page (say, "Saved")
 uint8_t qrModules[45 * 45];   // the Wi-Fi QR code, one byte per module (1 = dark), row by row
 int qrSize = 0;               // modules per side (0: none)
 
@@ -1672,17 +1686,34 @@ const char PORTAL_STYLE[] =
   "input{width:100%;box-sizing:border-box;padding:.6em;font-size:1em;border:1px solid #bbb;border-radius:8px}"
   "button{margin-top:1em;padding:.7em 1.2em;font-size:1em;border:0;border-radius:8px;background:#d3264a;color:#fff}"
   ".net{display:block;width:100%;text-align:left;background:#f2f0f5;color:#222;margin:.3em 0}"
-  ".muted{color:#666;font-size:.9em}</style>";
+  ".muted{color:#666;font-size:.9em}.note{background:#e8f6ec;padding:.6em .8em;border-radius:8px}"
+  ".saved{display:flex;align-items:center;justify-content:space-between;gap:.5em;padding:.4em 0;border-bottom:1px solid #eee}"
+  ".saved form{margin:0}.saved button{margin:0;padding:.4em .8em;background:#666}"
+  ".done{background:#1f7a3d}</style>";
 
 void portalSendPage(const String &body) {
+  portalUntil = millis() + PORTAL_OPEN_MS;   // someone's using it: keep it open
   web->send(200, "text/html; charset=utf-8",
             String("<!doctype html><title>Heart Link Wi-Fi</title>") + PORTAL_STYLE + body);
 }
 
 void portalHandleRoot() {
   String body = "<h1>&#9829; Heart Link Wi-Fi setup</h1>";
+  if (portalNote.length()) body += "<p class=note>" + portalNote + "</p>";
+  portalNote = "";
   if (cfg.ok) {
-    body += "<p>Choose your home Wi-Fi network for <b>" + htmlEscape(cfg.name) + "</b>. 2.4 GHz networks only.</p>";
+    body += "<p><b>" + htmlEscape(cfg.name) + "</b> joins whichever of these networks is in range, and moves "
+            "between them by itself.</p>";
+    if (cfg.wifiCount) {
+      for (int i = 0; i < cfg.wifiCount; i++) {
+        String safe = htmlEscape(cfg.wifi[i].ssid);
+        body += "<div class=saved><span>" + safe + "</span><form method=post action=/forget><input type=hidden name=s value=\"" + safe +
+                "\"><button>Remove</button></form></div>";
+      }
+    } else {
+      body += "<p class=muted>No networks yet.</p>";
+    }
+    body += "<h2>Add a network</h2><p class=muted>2.4 GHz networks only.</p>";
   } else {
     body += "<p>Choose your home Wi-Fi network (2.4 GHz networks only), and type the invite code that came with "
             "this Heart Link.</p>";
@@ -1704,20 +1735,32 @@ void portalHandleRoot() {
   }
   body += "<form method=post action=/save><label for=s>Network name</label><input id=s name=s maxlength=32 required>"
           "<label for=p>Password</label><input id=p name=p type=password maxlength=63>";
-  if (!cfg.ok) {
-    body += "<label for=c>Invite code</label><input id=c name=c required maxlength=20 autocapitalize=characters "
-            "autocomplete=off placeholder='XXXX-XXXX-XXXX'>";
-  }
-  body += "<button>Save and connect</button></form>";
-  if (cfg.wifiCount) {
-    body += "<p class=muted>Already saved: ";
-    for (int i = 0; i < cfg.wifiCount; i++) {
-      if (i) body += ", ";
-      body += htmlEscape(cfg.wifi[i].ssid);
+  if (cfg.ok) {
+    if (cfg.wifiCount >= MAX_WIFI) {
+      body += "<p class=muted>The list is full: adding a network forgets " + htmlEscape(cfg.wifi[MAX_WIFI - 1].ssid) +
+              ".</p>";
     }
-    body += "</p><form method=post action=/forget><button style='background:#666'>Forget saved networks</button></form>";
+    body += "<button>Add</button></form>";
+    if (cfg.wifiCount) {
+      body += "<form method=post action=/done><button class=done>Done: connect now</button></form>";
+    }
+  } else {
+    body += "<label for=c>Invite code</label><input id=c name=c required maxlength=20 autocapitalize=characters "
+            "autocomplete=off placeholder='XXXX-XXXX-XXXX'><button>Save and connect</button></form>";
   }
   portalSendPage(body);
+}
+
+void portalBackToList(const String &note) {
+  portalUntil = millis() + PORTAL_OPEN_MS;
+  portalNote = note;
+  web->sendHeader("Location", "/", true);
+  web->send(303, "text/plain", "");
+}
+
+void portalRestart(const String &body) {
+  portalSendPage(body);
+  restartAtMs = millis() + 2000;
 }
 
 void portalHandleSave() {
@@ -1725,6 +1768,10 @@ void portalHandleSave() {
   ssid.trim();
   if (!ssid.length() || ssid.length() > 32 || pass.length() > 63) {
     portalSendPage("<h1>Hmm</h1><p>That network name doesn't look right. <a href=/>Try again</a>.</p>");
+    return;
+  }
+  if (pass.length() > 0 && pass.length() < 8) {
+    portalSendPage("<h1>Hmm</h1><p>Wi-Fi passwords have at least 8 characters. <a href=/>Try again</a>.</p>");
     return;
   }
   if (!cfg.ok) {
@@ -1737,18 +1784,25 @@ void portalHandleSave() {
     prefs.begin("heartlink", false);
     prefs.putString("invite", code);
     prefs.end();
+    rememberWifi(ssid.c_str(), pass.c_str());
+    portalRestart("<h1>Saved &#9829;</h1><p>Your Heart Link is restarting and will join <b>" +
+                  htmlEscape(ssid.c_str()) + "</b>. You can close this page.</p>");
+    return;
   }
+  // Set up already: back to the list, to add more networks, until Done
   rememberWifi(ssid.c_str(), pass.c_str());
-  portalSendPage("<h1>Saved &#9829;</h1><p>Your Heart Link is restarting and will join <b>" +
-                 htmlEscape(ssid.c_str()) + "</b>. You can close this page.</p>");
-  restartAtMs = millis() + 2000;
+  portalBackToList("Saved <b>" + htmlEscape(ssid.c_str()) + "</b>. Add another network, or tap Done.");
 }
 
 void portalHandleForget() {
-  cfg.wifiCount = 0;
-  saveWifiList();
-  web->sendHeader("Location", "/", true);
-  web->send(303, "text/plain", "");
+  String ssid = web->arg("s");
+  forgetWifi(ssid.c_str());
+  portalBackToList("Removed <b>" + htmlEscape(ssid.c_str()) + "</b>.");
+}
+
+void portalHandleDone() {
+  portalRestart("<h1>All set &#9829;</h1><p>Your Heart Link is restarting and will join whichever of its networks "
+                "is in range. You can close this page.</p>");
 }
 
 void portalRedirect() {
@@ -1776,6 +1830,7 @@ void portalStart(unsigned long now) {
   web->on("/", HTTP_GET, portalHandleRoot);
   web->on("/save", HTTP_POST, portalHandleSave);
   web->on("/forget", HTTP_POST, portalHandleForget);
+  web->on("/done", HTTP_POST, portalHandleDone);
   web->onNotFound(portalRedirect);
   web->begin();
   Serial.printf("Wi-Fi setup: join %s (password %s), then open http://192.168.4.1\n", apName, apPass);

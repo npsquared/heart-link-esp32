@@ -287,10 +287,15 @@ sequenceDiagram
   D->>D: join home Wi-Fi, connect to the server
 ```
 
+On a device that's already set up (BOOT held 5 s), the page instead lists the networks it knows, each with a
+**Remove** button, and a form to add one. **Add** (`POST /save`) and **Remove** (`POST /forget`) go back to the
+list without a restart, so the owner can add several networks in one visit; **Done** (`POST /done`) restarts the device, which then joins whichever network is in range.
+The list holds 6; adding a seventh forgets the oldest.
+
 The setup network's password is 8 digits derived from the device id, shown only on the device's own screen, in
 text and as a standard Wi-Fi QR code, `WIFI:T:WPA;S:HeartLink-XXXX;P:<password>;;` (version 1-7, medium error correction, drawn with a quiet zone on a white
-square so phone cameras read it off the dark screen). The page closes after 10 minutes. It never shows saved
-passwords.
+square so phone cameras read it off the dark screen). The page closes 10 minutes after it was last used, and the
+device restarts. It never shows saved passwords.
 
 ## 7. Protocol (version 2)
 
@@ -411,9 +416,10 @@ stateDiagram-v2
   NoNetwork: No known network
 ```
 
-`WiFiMulti` joins the strongest stored network. Arduino's built-in auto-reconnect is **off**: it only retries the
-network that disappeared and keeps the driver too busy to scan, so a device couldn't move from home Wi-Fi to a
-hotspot without a restart. While the setup page is open, the Wi-Fi task pauses.
+`WiFiMulti` joins the strongest stored network in range. When that network goes away, the Wi-Fi task scans again
+and joins another, with no restart. Arduino's built-in auto-reconnect is **off**: it only retries the network that
+disappeared and keeps the driver too busy to scan, so a device couldn't move from home Wi-Fi to a hotspot without a
+restart. While the setup page is open, the Wi-Fi task pauses.
 
 ## 8. Server and admin panel (Windows)
 

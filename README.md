@@ -78,7 +78,12 @@ port before each upload. You don't need any of the libraries from Waveshare's re
   counts, for example "2 of 3 online".
 - **Wi-Fi setup:** hold **BOOT** for 5 seconds to open the Wi-Fi setup page again (moving house, new router,
   adding a phone hotspot). The screen shows a QR code: point a phone's camera at it to join the device's setup
-  Wi-Fi, and the page opens.
+  Wi-Fi, and the page opens. It lists the networks the device knows (up to 6): **Add** new ones, **Remove** old
+  ones, then tap **Done**, and the device restarts and joins whichever is in range. Nothing else is lost: its name,
+  group and server login stay as they were.
+- **Several Wi-Fi networks:** the device moves between its networks by itself, with no restart: when the network
+  it's on goes away, it joins the strongest of its other networks in range (say, home Wi-Fi, then your phone's
+  hotspot in the car, then the office Wi-Fi). Networks must be 2.4 GHz.
 
 ### Near and far
 
