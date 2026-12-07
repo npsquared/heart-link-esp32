@@ -135,8 +135,7 @@ input {
 .devinfo dd { margin: 0; }
 details { margin: 8px 0; }
 summary { cursor: pointer; color: var(--muted); }
-.wifi-row { display: grid; grid-template-columns: 1fr 1fr auto auto; gap: 8px; margin: 6px 0; }
-.wifi-row .hotspot { display: flex; align-items: center; gap: 6px; margin: 0; font-weight: 400; }
+.wifi-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; margin: 6px 0; }
 .invite-row { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin: 6px 0; }
 
 /* Gift cards: printed in black on white whatever the theme */
