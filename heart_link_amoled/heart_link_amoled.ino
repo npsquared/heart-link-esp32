@@ -247,28 +247,6 @@ struct Spin {
 
 const float HALF_TURN = 3.14159265f;
 
-// An angle brought into -half turn .. +half turn, so the heart always takes
-// the short way round
-float wrapAngle(float a) {
-  while (a > HALF_TURN) a -= 2 * HALF_TURN;
-  while (a < -HALF_TURN) a += 2 * HALF_TURN;
-  return a;
-}
-
-// Moves the spring on by dt seconds, pulling the heart towards `target`,
-// which is itself turning at `targetSpeed`
-void spinStep(Spin &s, float target, float targetSpeed, float dt) {
-  float stiff = SPIN_FREQ * SPIN_FREQ, damp = 2 * SPIN_DAMP * SPIN_FREQ;
-  s.speed += (stiff * wrapAngle(target - s.tilt) + damp * (targetSpeed * SPIN_FOLLOW - s.speed)) * dt;
-  s.tilt = wrapAngle(s.tilt + s.speed * dt);
-  // Jelly: squashes while the heart swings behind or past where it should be,
-  // and jiggles back on a spring of its own
-  float want = fminf(JELLY_AMOUNT * fabsf(s.speed - targetSpeed), JELLY_MAX);
-  float jStiff = JELLY_FREQ * JELLY_FREQ, jDamp = 2 * JELLY_DAMP * JELLY_FREQ;
-  s.squashSpeed += (jStiff * (want - s.squash) - jDamp * s.squashSpeed) * dt;
-  s.squash += s.squashSpeed * dt;
-}
-
 // The little hearts that float up from where you tapped
 struct Spark {
   float x, y;          // where it started
@@ -323,6 +301,30 @@ struct View {
   bool  charging;    // the battery is charging
   bool  muted;       // the chime is muted (PWR button): a crossed-out speaker
 };
+
+// Arduino adds declarations of every function just above the first one in
+// the sketch, so no function may come before the types they use (View etc.)
+// An angle brought into -half turn .. +half turn, so the heart always takes
+// the short way round
+float wrapAngle(float a) {
+  while (a > HALF_TURN) a -= 2 * HALF_TURN;
+  while (a < -HALF_TURN) a += 2 * HALF_TURN;
+  return a;
+}
+
+// Moves the spring on by dt seconds, pulling the heart towards `target`,
+// which is itself turning at `targetSpeed`
+void spinStep(Spin &s, float target, float targetSpeed, float dt) {
+  float stiff = SPIN_FREQ * SPIN_FREQ, damp = 2 * SPIN_DAMP * SPIN_FREQ;
+  s.speed += (stiff * wrapAngle(target - s.tilt) + damp * (targetSpeed * SPIN_FOLLOW - s.speed)) * dt;
+  s.tilt = wrapAngle(s.tilt + s.speed * dt);
+  // Jelly: squashes while the heart swings behind or past where it should be,
+  // and jiggles back on a spring of its own
+  float want = fminf(JELLY_AMOUNT * fabsf(s.speed - targetSpeed), JELLY_MAX);
+  float jStiff = JELLY_FREQ * JELLY_FREQ, jDamp = 2 * JELLY_DAMP * JELLY_FREQ;
+  s.squashSpeed += (jStiff * (want - s.squash) - jDamp * s.squashSpeed) * dt;
+  s.squash += s.squashSpeed * dt;
+}
 
 // A colour part way between two colours (f = 0 gives a, f = 1 gives b)
 uint16_t mixColor(const uint8_t a[3], const uint8_t b[3], float f) {
