@@ -356,6 +356,7 @@ ahead of use.
 | `heartlink/v2/<gid>/admin/update/<board>` | `{"v":1,"id":…,"version":…,"board":…,"size":…,"sha256":…}`: a firmware update offer | QoS 1, **retained** | the admin panel |
 | `heartlink/v2/<gid>/admin/firmware/<board>` | the firmware file (`.ino.bin`, up to 3 MB) | QoS 1, **retained** | the admin panel |
 | `heartlink/enroll/<enroll id>` | `{"v":1,"iv":…,"ct":…}`: AES-256-GCM settings (base64) | QoS 1, **retained** | the admin panel, for an invite; cleared once used or cancelled |
+| `heartlink/v2/directory` | `{"v":1,"at":…,"groups":[{"gid":…,"name":…,"devices":[{"id":…,"name":…,"board":…,"invite":…}]}]}`: names only, no keys | QoS 1, **retained** | the admin panel, on connect and after every change; read by Box Home screens |
 
 `<device>` is the device's login. Each device subscribes to `heartlink/v2/<gid>/+/msg` and `…/+/status`. Its
 client id and username are its login: its device id, or for an invited device a random `hi…` name; the status's
@@ -528,6 +529,12 @@ flowchart LR
   `heartlink-admin` role so the admin may publish test hearts and invites; a `heartlink-enroll` role
   (`subscribePattern heartlink/enroll/%c`); and the `heartlink-enroll` client, with the password from
   `enroll-password.txt` (its hash is noted on the client, so the password is only reset when the file changed).
+  It also makes the view-only `heartlink-viewer` role (`subscribePattern` on `heartlink/v2/+/+/status`,
+  `heartlink/v2/+/+/msg` and `heartlink/v2/directory`) and client, with the password from `viewer-password.txt`
+  (made by `admin-panel.ps1` the first time it's needed), the same way.
+- **Box Home screens** (Esp32Display repo) show the panel's groups, status and activity from anywhere, through the
+  devices' TLS port 8883 with the `heartlink-viewer` login. The panel's **Box display** dialog sends them the
+  server address, CA and that login (a POST to the box's `/heartlink` page, checked against its update code).
 - **Lessons from deployment** (handled by `setup-server.ps1`):
   - Mosquitto on Windows creates files readable only by the account that made them (`mosquitto_fopen` with
     `restrict_read`). The service runs as SYSTEM, so files the script makes must inherit the folder's permissions,
@@ -548,6 +555,7 @@ flowchart LR
 | A fake server | Devices trust only the private CA. The common-name check is skipped on purpose (a home device may use the PC's local address), which is safe only while `ca.key` stays private |
 | Strangers using the broker | `allow_anonymous false`; per-device 24-character random passwords; default dynsec access denies everything not granted |
 | The admin interface | Websocket listener bound to 127.0.0.1; admin password in an admin-only folder; the panel page gets it only through a one-time token |
+| A lost Box Home screen (view-only login) | It can only subscribe to status, messages and the directory: names and who's online, never keys, invite codes or firmware. It can't publish anything. Change `viewer-password.txt` to lock it out |
 | Secrets in git | Nothing personal is in the repo; device settings live in device flash, server secrets in `C:\ProgramData\HeartLink`. `heartlink_server.h` (server address, CA, invite login) is generated into the sketch folders and git-ignored |
 | Someone with a sketch build (the invite login) | It can only subscribe to `heartlink/enroll/<its own client id>`. To find an invite it must guess a 60-bit code; to read one it needs the code (PBKDF2, 10 000 rounds, then AES-256-GCM). It can't publish anything |
 | A lost or intercepted gift card | Its code is one-use: cancel it in the panel before it's used. Once used, the settings are deleted from the broker and the code is worthless |

@@ -10,7 +10,10 @@
 <body>
   <header class="topbar">
     <div class="brand"><span class="logo" aria-hidden="true">&#9829;</span> Heart Link Admin</div>
-    <div class="conn" id="conn"><span class="dot"></span><span id="connText">Connecting&hellip;</span></div>
+    <div class="topbar-right">
+      <button class="ghost small" id="boxBtn" disabled title="Show these groups on a Box Home screen">Box display</button>
+      <div class="conn" id="conn"><span class="dot"></span><span id="connText">Connecting&hellip;</span></div>
+    </div>
   </header>
 
   <main class="layout">
@@ -150,6 +153,35 @@
       <div class="actions">
         <button type="button" class="ghost" data-close>Cancel</button>
         <button class="primary" id="updatePush" disabled>Send update</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Show the groups on a Box Home screen -->
+  <dialog id="boxDialog">
+    <form method="dialog" id="boxForm">
+      <h2>Box display</h2>
+      <p class="hint">Shows these groups, who's online and the hearts going by on a Box Home screen (the 4" touch box),
+        from anywhere it has Wi-Fi. It connects to your server like a Heart Link device does, with its own view-only
+        login: it can't change anything, send hearts, or see the groups' keys.</p>
+      <p class="hint">Turn the box on, on this PC's Wi-Fi. Its update code is in Setup &rarr; Updates over Wi-Fi.</p>
+      <label>The box's address
+        <input id="boxAddress" placeholder="box-home.local">
+      </label>
+      <label>Update code
+        <input id="boxCode" inputmode="numeric" maxlength="6" placeholder="6 digits">
+      </label>
+      <p id="boxResult" class="hint"></p>
+      <details>
+        <summary>Or copy and paste</summary>
+        <p class="hint">Copy these settings, open <span class="mono">http://box-home.local/heartlink</span>, paste them
+          and enter the update code. Keep them private: they include the view-only password.</p>
+        <textarea id="boxSettings" class="mono" rows="5" readonly></textarea>
+        <button type="button" class="ghost small" id="boxCopy">Copy</button>
+      </details>
+      <div class="actions">
+        <button type="button" class="ghost" data-close>Close</button>
+        <button class="primary" id="boxSend">Send to the box</button>
       </div>
     </form>
   </dialog>

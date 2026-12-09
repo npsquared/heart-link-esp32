@@ -8,6 +8,9 @@
 //   - invites: heartlink/enroll/<enrollment id> (retained, encrypted with the code)
 //   - firmware updates: heartlink/v2/<group>/admin/update/<board> (the offer) and
 //     .../admin/firmware/<board> (the file), both retained
+//   - for a Box Home screen ("Box display"): heartlink/v2/directory (retained), the
+//     groups' and devices' names, without keys. A view-only login reads it, with
+//     the status and activity topics, from anywhere.
 // Devices are set up over USB with Web Serial (Edge / Chrome), or with an
 // invite code that the device's owner types into its Wi-Fi setup page.
 'use strict';
@@ -18,6 +21,9 @@ const ROLE_PREFIX = 'hl-group-';      // dynsec role   "hl-group-<gid>"
 const ADMIN_ROLE = 'heartlink-admin'; // lets the admin send test hearts and invites
 const ENROLL_ROLE = 'heartlink-enroll';
 const ENROLL_PREFIX = 'heartlink/enroll/';
+const VIEWER_ROLE = 'heartlink-viewer';
+const DIRECTORY_TOPIC = 'heartlink/v2/directory';
+const BOX_PREFS_KEY = 'heartlink.boxAddress';
 const INVITE_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'; // no I, L, O, U
 const INVITE_ITERATIONS = 10000;
 
@@ -252,6 +258,46 @@ async function bootstrap() {
     await dynsec([{ command: 'addClientRole', username: state.cfg.adminUser, rolename: ADMIN_ROLE, priority: 0 }]);
   }
   await bootstrapEnroll();
+  await bootstrapViewer();
+}
+
+// The view-only login for a Box Home screen: it can read who's in which group,
+// their status, and the hearts going by. It can't send, change, or read keys.
+async function bootstrapViewer() {
+  const { viewerUser: user, viewerPassword: password } = state.cfg;
+  if (!user || !password) return;
+  const acls = ['heartlink/v2/+/+/status', 'heartlink/v2/+/+/msg', DIRECTORY_TOPIC]
+    .map((topic) => ({ acltype: 'subscribePattern', topic, priority: 0, allow: true }));
+  await dynsec([{ command: 'createRole', rolename: VIEWER_ROLE, textname: 'Heart Link view-only (Box Home)', acls }],
+    { allowErrors: ['already', 'exists'] });
+  const passwordId = (await sha256Hex('heartlink-viewer:' + password)).slice(0, 16);
+  const [existing] = await dynsec([{ command: 'getClient', username: user }], { allowErrors: ['not found'] });
+  const client = existing.data?.client;
+  if (!client) {
+    await dynsec([{
+      command: 'createClient', username: user, password, textname: 'Box Home screens (view only)',
+      textdescription: JSON.stringify({ passwordId }), roles: [{ rolename: VIEWER_ROLE, priority: 0 }],
+    }]);
+  } else if (parseJson(client.textdescription || '{}').passwordId !== passwordId) {
+    await dynsec([
+      { command: 'setClientPassword', username: user, password },
+      { command: 'modifyClient', username: user, textdescription: JSON.stringify({ passwordId }) },
+    ]);
+  }
+  if (client && !(client.roles || []).some((r) => r.rolename === VIEWER_ROLE)) {
+    await dynsec([{ command: 'addClientRole', username: user, rolename: VIEWER_ROLE, priority: 0 }]);
+  }
+  $('#boxBtn').disabled = false;
+}
+
+// Groups and device names for Box Home screens (no keys, no invite codes)
+async function publishDirectory() {
+  const groups = [...state.groups.values()].sort((a, b) => a.name.localeCompare(b.name)).map((g) => ({
+    gid: g.gid, name: g.name,
+    devices: g.members.map((id) => state.devices.get(id)).filter(Boolean)
+      .map((d) => ({ id: d.id, name: d.name, board: d.board || '', invite: !!d.invite })),
+  }));
+  await publishRetained(DIRECTORY_TOPIC, JSON.stringify({ v: 1, at: new Date().toISOString(), groups }));
 }
 
 // The shared login in every sketch (heartlink_server.h). %c is the MQTT client id,
@@ -309,6 +355,7 @@ async function refresh() {
   }
   render();
   for (const d of state.devices.values()) if (d.invite && state.status.has(d.id)) claimInvite(d);
+  publishDirectory().catch((e) => log('Could not update the list for Box Home screens: ' + e.message, 'bad'));
 }
 
 // ---------------------------------------------------------------- live traffic
@@ -351,6 +398,7 @@ async function claimInvite(d) {
     d.board = s.board || '';
     log(`${d.name} joined with its invite code`);
     render();
+    publishDirectory().catch(() => {});
   } catch (e) {
     log(`Could not finish ${d.name}'s invite: ${e.message}`, 'bad');
   } finally {
@@ -985,6 +1033,54 @@ function showGiftCards(g, devices) {
 }
 
 // ---------------------------------------------------------------- wiring
+// ---------------------------------------------------------------- Box Home screen
+// What a Box Home screen needs to show this panel's groups from anywhere: the
+// server's internet address, its certificate authority, and the view-only login.
+function boxSettings() {
+  const { cfg } = state;
+  return JSON.stringify({ v: 1, host: cfg.host, port: cfg.port, user: cfg.viewerUser, pass: cfg.viewerPassword, ca: cfg.ca });
+}
+
+function openBox() {
+  $('#boxAddress').value = localStorage.getItem(BOX_PREFS_KEY) || 'box-home.local';
+  $('#boxCode').value = '';
+  $('#boxResult').textContent = '';
+  $('#boxSettings').value = boxSettings();
+  $('#boxDialog').showModal();
+}
+
+async function sendToBox() {
+  const address = $('#boxAddress').value.trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+  const code = $('#boxCode').value.trim();
+  if (!address || !/^\d{6}$/.test(code)) {
+    $('#boxResult').textContent = 'Enter the box\'s address and its 6-digit update code.';
+    return;
+  }
+  localStorage.setItem(BOX_PREFS_KEY, address);
+  $('#boxSend').disabled = true;
+  $('#boxResult').textContent = 'Sending…';
+  try {
+    const r = await fetch(`http://${address}/heartlink?code=${encodeURIComponent(code)}`, {
+      method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: boxSettings(),
+    });
+    const text = await r.text();
+    $('#boxResult').textContent = text;
+    if (r.ok) { log(`Sent the Heart Link settings to the Box Home screen at ${address}`); toast('Sent to the box'); }
+  } catch (e) {
+    $('#boxResult').textContent = `Couldn't reach ${address}. Check the box is on this PC's Wi-Fi with its screen on, ` +
+      `or use the copy and paste way below.`;
+  } finally {
+    $('#boxSend').disabled = false;
+  }
+}
+
+$('#boxBtn').addEventListener('click', openBox);
+$('#boxForm').addEventListener('submit', (e) => { e.preventDefault(); sendToBox(); });
+$('#boxCopy').addEventListener('click', async () => {
+  await navigator.clipboard.writeText($('#boxSettings').value);
+  toast('Copied');
+});
+
 $('#newGroupBtn').addEventListener('click', () => {
   $('#groupName').value = '';
   $('#groupDialog').showModal();

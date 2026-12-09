@@ -52,6 +52,7 @@ code, .mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; f
 }
 .brand { font-weight: 650; font-size: 17px; display: flex; align-items: center; gap: 8px; }
 .logo { color: var(--accent); font-size: 20px; }
+.topbar-right { display: flex; align-items: center; gap: 16px; }
 .conn { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 14px; }
 .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--off); flex: none; }
 .conn.ok .dot { background: var(--good); }
@@ -125,6 +126,12 @@ input {
   font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line);
   background: var(--bg); color: var(--text); width: 100%;
 }
+textarea {
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12px; padding: 8px 10px;
+  border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text);
+  width: 100%; box-sizing: border-box; resize: vertical; margin-bottom: 6px; word-break: break-all;
+}
+details summary { cursor: pointer; color: var(--muted); margin: 8px 0; }
 .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 
 .steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 12px; }
