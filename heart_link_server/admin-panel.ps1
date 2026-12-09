@@ -162,6 +162,23 @@ $serverFile = Join-Path $DataDir 'server.json'
 $passwordFile = Join-Path $DataDir 'dynsec-admin-password.txt'
 $caFile = Join-Path $DataDir 'ca.crt'
 
+$viewerPasswordFile = Join-Path $DataDir 'viewer-password.txt'
+
+# The password of the view-only login a Box Home screen uses ("Box display" in
+# the panel). Made the first time it's needed; the panel creates the login.
+function ViewerPassword {
+  if (Test-Path $viewerPasswordFile) {
+    $existing = (Get-Content $viewerPasswordFile -Raw).Trim()
+    if ($existing) { return $existing }
+  }
+  $alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
+  $bytes = New-Object byte[] 24
+  [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+  $password = -join ($bytes | ForEach-Object { $alphabet[$_ % $alphabet.Length] })
+  [System.IO.File]::WriteAllText($viewerPasswordFile, $password, $Utf8)
+  return $password
+}
+
 # Read for every request, so running setup-server.ps1 again needs no restart here
 function ConfigBytes {
   $server = Get-Content $serverFile -Raw | ConvertFrom-Json
@@ -174,6 +191,8 @@ function ConfigBytes {
     ca             = (Get-Content $caFile -Raw).Trim() + "`n"
     enrollUser     = $server.enrollUser
     enrollPassword = $server.enrollPassword
+    viewerUser     = 'heartlink-viewer'
+    viewerPassword = (ViewerPassword)
   } | ConvertTo-Json -Compress
   return [System.Text.Encoding]::UTF8.GetBytes($config)
 }

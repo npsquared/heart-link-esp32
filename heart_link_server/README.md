@@ -152,9 +152,30 @@ PC.
 | Test a group | **Send test heart**: every device in the group beats and shows "from Admin". The activity list shows who confirmed it. |
 | Remove a device | **Remove**. It's disconnected and can't log in again, until you add it to a group again (over USB, or with a new invite code after erasing it, see step 5). |
 | Delete a group | **Delete group**. All its devices are removed. |
+| See it on a Box Home screen | **Box display**, at the top. See [On a Box Home screen](#on-a-box-home-screen). |
 
 The activity list on the right shows hearts, confirmations and devices coming and going, live. A message signed with
 the wrong key is shown in red: that shouldn't happen.
+
+### On a Box Home screen
+
+The Box Home sketch (in the Esp32Display repo) for the 4" Waveshare touch box has a **Heart Link** tile that
+shows your groups, which devices are online, and the hearts going by, live. It works from anywhere the box has
+Wi-Fi: it connects to Mosquitto on port 8883, through DuckDNS and your port forward, the same way Heart Link
+devices do. Nothing new is opened on your router, and the panel itself stays on this PC.
+
+The box signs in with its own **view-only** login, `heartlink-viewer`, which the panel makes. It can read the
+group and device names, each device's status and the hearts' messages, and nothing else: it can't send hearts,
+change groups or devices, or see the groups' secret keys or invite codes. To read names, the panel keeps a list of
+groups and devices (no keys) on the server, updated every time you open the panel or change something.
+
+To set up a box: turn it on, on this PC's Wi-Fi, and find its update code in **Setup → Updates over Wi-Fi**. In
+the panel, **Box display**, enter the code, and **Send to the box**. (Or copy the settings shown there and paste
+them at `http://box-home.local/heartlink`.) The box's Heart Link tile then connects by itself, at home or away.
+
+If a box is lost, change the view-only password: delete `C:\ProgramData\HeartLink\viewer-password.txt`, run
+`admin-panel.ps1 -Install` again, open the panel (it sets the new password), and send the settings to your other
+boxes again.
 
 ## 5. Giving a pair as a gift
 
@@ -230,7 +251,8 @@ The old `secrets.h` files in the sketch folders aren't used any more; you can de
 
 - **Security:** connections are encrypted; each device has its own password, can only reach its own group's
   topics, and can only send as itself. Every heart is also signed with its group's secret key, which devices check
-  on radio and internet messages alike. The admin panel's port only accepts connections from this PC. Keep Mosquitto
+  on radio and internet messages alike. The admin panel's port only accepts connections from this PC. A Box Home
+  screen's login is view-only (see [On a Box Home screen](#on-a-box-home-screen)). Keep Mosquitto
   up to date by installing new versions from mosquitto.org now and then.
 - **Invite codes:** a device's settings wait on your server, encrypted with its code, until it collects them. The
   server keeps each unused code with the device's account (in `dynamic-security.json`, which only administrators
