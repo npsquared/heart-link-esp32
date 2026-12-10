@@ -57,8 +57,9 @@ port before each upload. You don't need any of the libraries from Waveshare's re
    replaces these steps.
 2. **Upload** [`heart_link_amoled`](heart_link_amoled/heart_link_amoled.ino) to each device. It's the same sketch
    for every device: nothing personal is compiled in. The server set-up writes `heartlink_server.h` (your server's
-   address and certificate) into the sketch folder, and the sketch includes it; git ignores it. A new device shows
-   its **Wi-Fi setup** screen.
+   address and certificate) into the sketch folder, and the sketch includes it; git ignores it. Running Mosquitto somewhere else? Copy
+   [`heartlink_server.example.h`](heart_link_amoled/heartlink_server.example.h) to `heartlink_server.h` and fill it in.
+   A new device shows its **Wi-Fi setup** screen.
 3. **Put each device in a group**, in the admin panel, one of two ways:
    - **Add device**, over USB, for devices you keep: it gets a name (shown on the others), its group's secret key
      and its own login for your server. You can preload your Wi-Fi networks too.
@@ -271,6 +272,8 @@ change `IMU_SWAP_XY`, `IMU_X_SIGN` or `IMU_Y_SIGN`.
   file.
 - The admin panel uses [MQTT.js](https://github.com/mqttjs/MQTT.js) (MIT licence), in
   `heart_link_server/admin/vendor/`.
+- The screen font is made from [Inter](https://github.com/rsms/inter) (SIL Open Font License) and the heart from
+  DejaVu Sans. Details of every third-party part are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Links
 
@@ -278,3 +281,13 @@ change `IMU_SWAP_XY`, `IMU_X_SIGN` or `IMU_Y_SIGN`.
 - [Arduino_GFX library](https://github.com/moononournation/Arduino_GFX)
 - [ESP32 Arduino docs](https://docs.espressif.com/projects/arduino-esp32/en/latest/)
 - [Mosquitto](https://mosquitto.org/)
+
+## Contributing and security
+
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). To report a security problem privately, see
+[SECURITY.md](SECURITY.md). The security design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#9-security-model).
+
+## License
+
+Heart Link is released under the [MIT License](LICENSE). Bundled third-party code and fonts keep their own licences:
+see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

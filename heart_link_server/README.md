@@ -47,7 +47,7 @@ at the current one.
    this folder:
 
    ```powershell
-   cd D:\Scripts\heart-link-esp32\heart_link_server
+   cd C:\path\to\heart-link-esp32\heart_link_server
    ```
 
 4. Run the updater set-up with your domain and token:

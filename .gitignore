@@ -1,6 +1,20 @@
 # Your settings, written by heart_link_server/setup-server.ps1: never committed
 heartlink_server.h
 secrets.h
+!heartlink_server.example.h
+
+# Keys, certificates, passwords and server state: never committed
+*.key
+*.pem
+*.crt
+*.csr
+*.p12
+*.pfx
+server.json
+dynamic-security.json
+*password*.txt
+mosquitto.conf
+passwords
 
 # Preview tool output
 tools/preview/build/
@@ -8,3 +22,22 @@ tools/preview/build/
 /turn.gif
 /faces.png
 /arrive.gif
+
+# Build output
+build/
+*.bin
+*.elf
+*.map
+
+# Editors and OS files
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Python
+__pycache__/
+*.pyc
+.venv/
