@@ -14,7 +14,11 @@
          the admin panel (admin-panel.ps1)
        - devices connect on port 8883, encrypted, no anonymous access
        - the admin panel connects on port 8884, from this PC only
-    4. Opens TCP port 8883 in Windows Firewall, and restarts the Mosquitto service.
+       - every sign-in (with the IP address it came from), refused login, subscription
+         and message is logged in C:\ProgramData\HeartLink\logs (see -LogDetail)
+    4. Opens TCP port 8883 in Windows Firewall, and restarts the Mosquitto service,
+       and adds the scheduled task "Heart Link log rotation": each time Windows starts,
+       it files the logs away in dated files, and deletes ones older than -LogDays.
     5. Saves the server's address for the admin panel (server.json), and for the
        sketches (heartlink_server.h in each sketch folder, which git ignores), so a
        device can join with an invite code instead of being plugged into this PC.
@@ -34,11 +38,18 @@ param(
   [int]$Port = 8883,
   [int]$WsPort = 8884,    # the admin panel's local-only websocket port
   [switch]$NewCertificateAuthority,
-  [switch]$UPnP   # ask the router to forward the port, instead of setting it up by hand
+  [switch]$UPnP,  # ask the router to forward the port, instead of setting it up by hand
+  [ValidateSet('Full', 'Connections')][string]$LogDetail = 'Full',
+                  # Full: also every message (topic and size) and subscription, and the
+                  # devices' keep-alive pings: about 1 MB a day per device.
+                  # Connections: sign-ins with IP address, sign-outs, refused logins,
+                  # subscriptions and errors: a much smaller log
+  [int]$LogDays = 30   # how long to keep the dated log files; 0 keeps them for ever
 )
 
 $ErrorActionPreference = 'Stop'
 $DataDir = Join-Path $env:ProgramData 'HeartLink'
+$LogDir = Join-Path $DataDir 'logs'
 $MosquittoDir = Join-Path $env:ProgramFiles 'mosquitto'
 
 function Step($text) { Write-Host "`n== $text" -ForegroundColor Cyan }
@@ -111,7 +122,7 @@ Step 'Admin account'
 # on first start, with an "admin" account using the password in this file.
 $adminPasswordFile = Join-Path $DataDir 'dynsec-admin-password.txt'
 $dynsecFile = Join-Path $DataDir 'dynamic-security.json'
-$logFile = Join-Path $DataDir 'mosquitto.log'
+$logFile = Join-Path $LogDir 'mosquitto.log'
 if (Test-Path $adminPasswordFile) {
   Write-Host 'Keeping the existing admin password'
 } else {
@@ -151,7 +162,7 @@ Step 'Mosquitto config'
 $conf = Join-Path $MosquittoDir 'mosquitto.conf'
 $confOriginal = Join-Path $MosquittoDir 'mosquitto.conf.original'
 if ((Test-Path $conf) -and -not (Test-Path $confOriginal)) { Copy-Item $conf $confOriginal }
-Set-Content -Path $conf -Encoding Ascii -Value @(
+$confLines = @(
   '# Heart Link v2 (written by heart_link_server\setup-server.ps1)',
   "# The original config is in mosquitto.conf.original",
   'allow_anonymous false',
@@ -172,9 +183,22 @@ Set-Content -Path $conf -Encoding Ascii -Value @(
   "listener $WsPort 127.0.0.1",
   'protocol websockets',
   '',
-  '# What happens (logins, errors) is logged here',
-  "log_dest file $logFile"
+  "# Activity log ($LogDetail): every connection with its IP address, and what clients do.",
+  '# Filed away in dated files by the "Heart Link log rotation" task when Windows starts.',
+  "log_dest file $logFile",
+  'connection_messages true',
+  'log_timestamp true',
+  'log_timestamp_format %Y-%m-%d %H:%M:%S',
+  'log_type error',
+  'log_type warning',
+  'log_type notice',
+  'log_type information'
 )
+if ($LogDetail -eq 'Full') {
+  # debug is what logs each message (topic and size, not its contents)
+  $confLines += @('log_type subscribe', 'log_type unsubscribe', 'log_type debug')
+}
+Set-Content -Path $conf -Encoding Ascii -Value $confLines
 Write-Host "Wrote $conf"
 
 # ---- 4. Firewall and service --------------------------------------------------
@@ -202,15 +226,28 @@ New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\mosquitto' -Name
 
 # Start a fresh log while the service is stopped. Mosquitto would create it
 # readable only by SYSTEM; making it here means administrators can read it too.
-# The previous log is kept as mosquitto.old.log.
+# The previous log is filed away in a dated file, as at every Windows start.
+# The logs folder inherits C:\ProgramData\HeartLink's permissions: administrators only.
 Stop-Service -Name mosquitto -ErrorAction SilentlyContinue
-$oldLog = Join-Path $DataDir 'mosquitto.old.log'
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+$rotateScript = Join-Path $DataDir 'rotate-logs.ps1'
+Copy-Item (Join-Path $PSScriptRoot 'rotate-logs.ps1') $rotateScript -Force
+# Logs from before the logs folder existed
+$legacy = Join-Path $LogDir ('mosquitto-' + (Get-Date -Format 'yyyy-MM-dd') + '-before-logs-folder.log')
+foreach ($old in @((Join-Path $DataDir 'mosquitto.old.log'), (Join-Path $DataDir 'mosquitto.log'))) {
+  if (Test-Path $old) {
+    & takeown /f $old /a | Out-Null
+    & icacls $old /reset | Out-Null
+    Get-Content -Path $old -Raw -ErrorAction SilentlyContinue | Add-Content -Path $legacy -NoNewline
+    Remove-Item -Path $old -Force
+  }
+}
 if (Test-Path $logFile) {
   & takeown /f $logFile /a | Out-Null
   & icacls $logFile /reset | Out-Null
-  Move-Item -Path $logFile -Destination $oldLog -Force
+  & $rotateScript -LogDir $LogDir -Days $LogDays   # Mosquitto is stopped, so it stays stopped
 }
-New-Item -ItemType File -Path $logFile | Out-Null
+if (-not (Test-Path $logFile)) { New-Item -ItemType File -Path $logFile | Out-Null }
 
 Start-Service -Name mosquitto
 # Give it a few seconds: a service that can't load its config starts, then stops again
@@ -224,6 +261,26 @@ foreach ($p in @($Port, $WsPort)) {
   }
 }
 Write-Host "Mosquitto is running: devices on port $Port, admin panel on port $WsPort (this PC only)"
+
+# When Windows starts: file the logs away in dated files, and delete old ones.
+# Mosquitto locks its log while it runs, and stopping it at any other time would
+# lose pending invites and update offers (see rotate-logs.ps1). It runs from the
+# copy in C:\ProgramData\HeartLink, which only administrators can change.
+$rotateTask = 'Heart Link log rotation'
+try {
+  $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
+    -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$rotateScript`" -Days $LogDays"
+  $trigger = New-ScheduledTaskTrigger -AtStartup
+  $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+  Register-ScheduledTask -TaskName $rotateTask -Action $action -Trigger $trigger -Principal $principal `
+    -Settings $settings -Description 'Moves the Heart Link activity logs into dated files, and deletes old ones.' -Force | Out-Null
+  $keep = if ($LogDays -gt 0) { "kept for $LogDays days" } else { 'kept for ever' }
+  Write-Host "Activity log ($LogDetail): $logFile; filed away when Windows starts, $keep"
+} catch {
+  Write-Host "Could not create the scheduled task '$rotateTask' ($($_.Exception.Message)): the log won't be rotated." -ForegroundColor Yellow
+}
 
 # ---- 5. Settings for the admin panel and the sketches -------------------------
 Step 'Settings for the admin panel and the sketches'
@@ -305,4 +362,5 @@ Write-Host 'Next: install the admin panel (once; it then runs in the background,
 Write-Host '    powershell -ExecutionPolicy Bypass -File .\admin-panel.ps1 -Install'
 Write-Host 'Devices still on version 1 firmware can no longer connect: upload the new sketch and set the devices up in the panel.'
 
+Write-Host 'To see who signed in, and from where:  .\activity-log.ps1'
 Write-Host 'See heart_link_server\README.md for the details.'
