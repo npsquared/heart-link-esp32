@@ -80,6 +80,7 @@ It:
     `C:\ProgramData\HeartLink\dynamic-security.json`
   - devices connect on port 8883: encrypted, no anonymous access, and each device only into its own group
   - the admin panel connects on port 8884, from this PC only
+- turns on the activity log, in `C:\ProgramData\HeartLink\logs` (see [Activity logs](#activity-logs))
 - opens port 8883 in Windows Firewall and restarts Mosquitto
 - writes `heartlink_server.h` into the `heart_link_amoled` folder: your server's address,
   its certificate, and the login devices use to collect their settings with an invite code. Git ignores it, so it
@@ -210,6 +211,43 @@ radio regardless.
 You can still set up a gift over USB instead (**Add device**, leaving "Wi-Fi networks to preload" empty): the
 device then shows the QR code and setup page without asking for a code.
 
+## Activity logs
+
+Everything that reaches the server is logged on this PC, in `C:\ProgramData\HeartLink\logs`, which only
+administrators can read:
+
+| File | What's in it |
+|---|---|
+| `mosquitto.log` | Mosquitto: every connection with the **IP address** it came from, which device or login it signed in as, refused logins, sign-outs, subscriptions, errors, and (with the default `-LogDetail Full`) every message: its topic and size, not what it says |
+| `panel-access.log` | the admin panel: every request, with the address it came from (always this PC), the page, the answer and the browser. The link's secret token is left out |
+| `mosquitto-2026-12-01.log`, ... | older logs, filed away under the date they start |
+
+To see who signed in, and from where, run this in Administrator PowerShell, in this folder:
+
+```powershell
+.\activity-log.ps1                     # sign-ins of the last 7 days: time, IP address, device, login
+.\activity-log.ps1 -Days 30 -Ip 203.0.113.7
+.\activity-log.ps1 -Everything         # every logged event of the last 7 days, without keep-alive pings
+.\activity-log.ps1 -Follow             # watch events as they happen (Ctrl+C stops)
+.\activity-log.ps1 -Days 30 | Export-Csv sign-ins.csv -NoTypeInformation
+```
+
+A device's sign-in line names the device's id (the same as in the panel), so you can match a message line, which
+only names the device, to the address it came from.
+
+**How long they're kept.** Mosquitto locks its log while it runs, and stopping it would drop pending invite codes
+and update offers, so the logs are filed away when Windows starts (the scheduled task "Heart Link log rotation")
+and each time you run `setup-server.ps1`. Dated files older than 30 days are deleted then.
+
+**Settings** (options of `setup-server.ps1`; run it again with the same `-HostName` to change them):
+
+- `-LogDetail Connections`: sign-ins, sign-outs, refused logins, subscriptions and errors only. The default,
+  `Full`, also logs every message and each device's keep-alive ping every 30 seconds: roughly 1 MB a day per
+  device, until Windows next restarts.
+- `-LogDays 90`: keep dated files for 90 days instead of 30. `-LogDays 0` keeps them all.
+
+IP addresses are personal data. Keep the logs to yourself, and don't attach them to GitHub issues.
+
 ## Upgrading from version 1
 
 Version 1 used one shared password and a `secrets.h` in each sketch. Version 2 replaces both, so:
@@ -244,8 +282,9 @@ The old `secrets.h` files in the sketch folders aren't used any more; you can de
 | A gifted device says "That didn't work" | Its settings were damaged. **Cancel** the invite in the panel, make a new one, and enter the new code |
 | **Invite devices** says to run setup-server.ps1 again | You set up the server before invite codes existed: run `setup-server.ps1` again, restart the panel, and upload the sketch again |
 | The device's Serial Monitor says `Wi-Fi: none of my networks found` | Hold BOOT for 5 seconds and choose the Wi-Fi again on the setup page (2.4 GHz networks only) |
-| The Mosquitto service starts, then stops by itself | Its log says why: `Get-Content C:\ProgramData\HeartLink\mosquitto.log -Tail 20` |
-| See what Mosquitto is doing | Its log is `C:\ProgramData\HeartLink\mosquitto.log` (logins, disconnections, errors). For more detail, stop the service (`Stop-Service mosquitto`), then run `& "C:\Program Files\mosquitto\mosquitto.exe" -c "C:\Program Files\mosquitto\mosquitto.conf" -v` and watch. Press Ctrl+C and `Start-Service mosquitto` when done |
+| The Mosquitto service starts, then stops by itself | Its log says why: `Get-Content C:\ProgramData\HeartLink\logs\mosquitto.log -Tail 20` |
+| See what Mosquitto is doing | `.\activity-log.ps1 -Follow` in Administrator PowerShell, or see [Activity logs](#activity-logs) |
+| The logs aren't filed away | `C:\ProgramData\HeartLink\logs\rotate-last.txt` says what happened at the last Windows start |
 
 ## Notes
 
@@ -267,5 +306,5 @@ The old `secrets.h` files in the sketch folders aren't used any more; you can de
   then needs adding again in the panel.
 - **Undo everything:** put back `C:\Program Files\mosquitto\mosquitto.conf.original` as `mosquitto.conf`. Then
   run `admin-panel.ps1 -Uninstall`, and remove the firewall rule "Heart Link MQTT (TCP 8883)", the scheduled tasks
-  "Heart Link DuckDNS update" and "Heart Link UPnP forward", the router's port forward, and `C:\ProgramData\HeartLink`. To remove a UPnP
+  "Heart Link DuckDNS update", "Heart Link UPnP forward" and "Heart Link log rotation", the router's port forward, and `C:\ProgramData\HeartLink`. To remove a UPnP
   forward: `(New-Object -ComObject HNetCfg.NATUPnP).StaticPortMappingCollection.Remove(8883, 'TCP')`.

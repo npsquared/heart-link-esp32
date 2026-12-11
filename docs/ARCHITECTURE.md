@@ -493,7 +493,7 @@ flowchart LR
     direction TB
     CA["ca.key / ca.crt, server.key / server.crt"]
     DYN["dynamic-security.json<br/>groups, devices, roles, hashed passwords"]
-    ADM["dynsec-admin-password.txt, enroll-password.txt<br/>server.json, mosquitto.log"]
+    ADM["dynsec-admin-password.txt, enroll-password.txt<br/>server.json, logs folder (activity logs)"]
   end
 
   HDR["heartlink_server.h<br/>in the sketch folder (git-ignored)"]

@@ -20,7 +20,8 @@
   (8884), signed in as Mosquitto's "admin" account. The admin password is
   handed only to a page opened with a random token in its link, so other
   programs on this PC can't fetch it from the panel. The page is served to this
-  PC only.
+  PC only. Every request is logged, with the address it came from, in
+  C:\ProgramData\HeartLink\logs\panel-access.log (the link's token is left out).
 
   Set up the server with setup-server.ps1 first.
 #>
@@ -250,7 +251,23 @@ if ($Background) {
   Start-Process $url
 }
 
+# Access log: time, the address the request came from, what it asked for (without
+# the query, which holds the token), the answer. Filed away by rotate-logs.ps1.
+$AccessLog = Join-Path $DataDir 'logs\panel-access.log'
+function Access($ctx, [int]$status) {
+  try {
+    $req = $ctx.Request
+    $agent = if ($req.UserAgent) { $req.UserAgent -replace '[\r\n]', ' ' } else { '-' }
+    $line = '{0}: {1} {2} {3} {4} "{5}"' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $req.RemoteEndPoint,
+      $req.HttpMethod, $req.Url.AbsolutePath, $status, $agent
+    $dir = Split-Path $AccessLog
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    Add-Content -Path $AccessLog -Value $line
+  } catch { }
+}
+
 function Send($ctx, [int]$status, [byte[]]$body, [string]$type) {
+  Access $ctx $status
   $res = $ctx.Response
   $res.StatusCode = $status
   $res.ContentType = $type
@@ -295,6 +312,7 @@ try {
       Send $ctx 200 ([System.IO.File]::ReadAllBytes($file)) $types[$ext]
     } catch {
       Log "Request failed: $($_.Exception.Message)"
+      Access $ctx 500
       try { $ctx.Response.Abort() } catch { }
     }
   }

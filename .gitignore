@@ -16,6 +16,10 @@ dynamic-security.json
 mosquitto.conf
 passwords
 
+# Server activity logs (IP addresses): kept on the server PC, never committed
+*.log
+logs/
+
 # Preview tool output
 tools/preview/build/
 /preview.png
