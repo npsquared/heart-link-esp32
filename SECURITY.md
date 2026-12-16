@@ -12,7 +12,7 @@ can; this is a spare-time project, so please allow a couple of weeks before goin
 
 ## What's in scope
 
-- The device sketch (`heart_link_amoled/`): message signing, invite-code enrolment, the Wi-Fi setup page, firmware
+- The device sketch (`heart_link_amoled/`): message signing, invite-code enrolment, the Setup page, firmware
   updates.
 - The admin panel and server scripts (`heart_link_server/`): Mosquitto set-up, dynamic-security permissions, the
   local web server.

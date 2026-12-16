@@ -8,7 +8,8 @@
 // music-box chime, the heart beats and the message blinks with their name.
 // Hearts you haven't answered yet are counted at the bottom ("3 new from
 // Sam"), so you can see what came while muted or away; sending one clears it.
-// Holding BOOT for 5 seconds opens the Wi-Fi setup page.
+// Holding BOOT for 5 seconds opens the Setup page (Wi-Fi networks, heartface,
+// and joining a group with an invite code).
 // A short press of PWR (the other side button) mutes or unmutes the chime;
 // the setting is kept when the device restarts. (Holding PWR for 6 seconds
 // still switches the device off: the power chip does that by itself.)
@@ -37,7 +38,7 @@
 #include <WiFiMulti.h>
 #include "mqtt_client.h"   // the MQTT client built into the ESP32 boards package
 #include <Preferences.h>   // settings kept in flash
-#include <WebServer.h>     // the Wi-Fi setup page
+#include <WebServer.h>     // the Setup page
 #include <DNSServer.h>
 #include <ArduinoJson.h>   // Library Manager: "ArduinoJson" by Benoit Blanchon (v7)
 #include "mbedtls/md.h"    // HMAC-SHA256, for signing messages
@@ -103,7 +104,7 @@ uint8_t touchAddr = 0;
 // Types for the LINK section further down. They're up here because the
 // Arduino IDE declares every function near the top of the sketch, and those
 // declarations need these types to exist already.
-#define FW_VERSION_TEXT "2.5.0"   // raise this for every update you push from the admin panel
+#define FW_VERSION_TEXT "2.6.0"   // raise this for every update you push from the admin panel
 const char *FW_VERSION = FW_VERSION_TEXT;
 // The admin panel reads which board and version a firmware file is for from
 // this marker, and a device only installs a file that carries the marker for
@@ -321,7 +322,7 @@ enum Mode : uint8_t { MODE_RUN, MODE_UNSET, MODE_SETUP, MODE_ENROLL };
 
 struct View {
   unsigned long now;
-  Mode  mode;        // normal, "not set up yet", or the Wi-Fi setup instructions
+  Mode  mode;        // normal, "not set up yet", or the Setup page instructions
   LinkStatus link;   // can we reach the others, and how
   int   others;      // other devices known in the group
   int   nearby;      // ... heard by radio just now
@@ -363,7 +364,7 @@ struct View {
 // ---- Heartfaces ----
 // Each device has a heartface: how its heart looks. It's shown on the device
 // itself, and for a few seconds on the others when it sends them a heart.
-// Chosen on the Wi-Fi setup page. A face's number travels with the heart, so
+// Chosen on the Setup page. A face's number travels with the heart, so
 // never reorder this list: add new faces at the end.
 enum Paint : uint8_t { PAINT_SOLID, PAINT_FADE, PAINT_RAINBOW, PAINT_RIBS };
 
@@ -1110,7 +1111,7 @@ int drawWrapped(const char *text, int cx, int y, int size, uint16_t color, int m
   return y;
 }
 
-// The screens for "not set up yet" and the Wi-Fi setup instructions
+// The screens for "not set up yet" and the Setup page instructions
 void drawInfo(const View &v) {
   gfx->fillScreen(COL_BG);
   int cx = SCREEN_W / 2 + v.ox;
@@ -1129,7 +1130,7 @@ void drawInfo(const View &v) {
     drawWrapped(v.enrollDetail, cx, 300 + v.oy, 2, COL_DIMTEXT, 28);
     return;
   }
-  drawCentered(v.inviteSetup ? "Set me up" : "Wi-Fi setup", cx, 14 + v.oy, 3, COL_TEXT);
+  drawCentered(v.inviteSetup ? "Set me up" : "Setup page", cx, 14 + v.oy, 3, COL_TEXT);
   drawCentered("Scan with your phone's camera:", cx, 48 + v.oy, 2, COL_DIMTEXT);
   if (v.qrSize) drawQr(cx, 70 + v.oy, 216, v.qr, v.qrSize);
   drawCentered("or join this Wi-Fi network:", cx, 296 + v.oy, 2, COL_DIMTEXT);
@@ -1303,7 +1304,7 @@ void drawView(const View &v) {
       break;
     }
     case FOOT_FAILED:    drawCentered("Didn't arrive. Try again?", cx, 384 + v.oy, 2, COL_BAD); break;
-    case FOOT_HOLD:      drawCentered("Keep holding for Wi-Fi setup", cx, 384 + v.oy, 2, COL_ONLINE); break;
+    case FOOT_HOLD:      drawCentered("Keep holding for Setup page", cx, 384 + v.oy, 2, COL_ONLINE); break;
     case FOOT_MUTED:     drawCentered("Sound off", cx, 384 + v.oy, 2, COL_BAD); break;
     case FOOT_UNMUTED:   drawCentered("Sound on", cx, 384 + v.oy, 2, COL_GOOD); break;
   }
@@ -1330,7 +1331,9 @@ int previewQr(const char *text, uint8_t *modules) {
 // 7 = can't reach the server, 8 = the chime was just muted with PWR,
 // 9 = device held sideways, heart still swinging round (squashed),
 // 10 = 3 unread hearts from two people in a group, 11 = 7 from four people,
-// 12 = a heart arrived from Sam, showing Sam's heartface (Santa hat).
+// 12 = a heart arrived from Sam, showing Sam's heartface (Santa hat),
+// 13 = the Setup page on a device that's set up (no invite code asked for),
+// 14 = joining a new group from the Setup page, but the code wasn't found.
 // 100 and up: frames of a short film (50 per second) of someone turning the
 // device, for tools/preview/turn.sh.
 // 200 + n: heartface n, waiting (tools/preview/faces.sh shows them all).
@@ -1386,6 +1389,9 @@ void drawScene(float value, bool) {
     v.squash = 0.09f;
     demo = 1;   // otherwise just like 1
   }
+  bool setUp = demo == 13, rejoin = demo == 14;
+  if (setUp) demo = 5;
+  if (rejoin) demo = 6;
   int group = demo == 10 || demo == 11 ? demo : 0;
   if (group) demo = 0;   // otherwise just like 0
   v.now = 10000;
@@ -1393,10 +1399,11 @@ void drawScene(float value, bool) {
   static uint8_t qr[45 * 45];
   v.qrSize = previewQr("WIFI:T:WPA;S:HeartLink-2B4C;P:40718823;;", qr);
   v.qr = qr;
-  v.inviteSetup = true;
+  v.inviteSetup = !setUp;
   v.enrollHeading = demo == 12 ? "Updating" : demo == 7 ? "Can't connect" : "Code not found";
   v.enrollDetail = demo == 12 ? "Version 2.4.1\n40%\nPlease keep me switched on."
                  : demo == 7 ? "Server name not found:\nyourname.duckdns.org\nTrying again."
+                 : rejoin    ? "Hold BOOT 5 s to enter it again, or restart me to stay in my group."
                              : "Check the invite code: hold BOOT 5 s to enter it again.";
   v.deviceId = "hl3c84271a2b4c";
   v.apName = "HeartLink-2B4C";
@@ -1503,8 +1510,9 @@ int sendExpected = 0;              // devices reachable when we sent it
 int sendAcked = 0;                 // devices that confirmed it
 char lastFromName[16] = "";        // who sent the latest heart we received
 uint8_t lastFromFace = 0;          // ... and their heartface
-uint8_t myFace = 0;                // this device's heartface (FACES), chosen on the setup page
-char inviteCode[16] = "";          // an invite code entered on the setup page, until used
+uint8_t myFace = 0;                // this device's heartface (FACES), chosen on the Setup page
+char inviteCode[16] = "";          // an invite code entered on the Setup page, until used
+bool joiningNewGroup = false;      // set up already, but leaving its group to join with inviteCode
 
 uint32_t nextCounter = 1, counterLimit = 0;
 
@@ -1513,7 +1521,7 @@ volatile bool announceNow = false;     // (re)connected: publish our status
 esp_mqtt_client_handle_t mqtt = nullptr;
 char myMsgTopic[64], myStatusTopic[64], groupMsgTopic[64], groupStatusTopic[64];
 char statusOnline[256], statusOffline[200];
-volatile bool portalActive = false;   // Wi-Fi setup page open (see PORTAL)
+volatile bool portalActive = false;   // Setup page open (see PORTAL)
 WiFiMulti wifiMulti;
 
 const uint8_t BROADCAST_ADDR[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
@@ -1619,6 +1627,12 @@ void loadConfig() {
   }
   cfg.ok = haveKey && cfg.name[0] && strlen(cfg.group) == 8 && cfg.host[0] && cfg.user[0];
   myGroup = strtoul(cfg.group, nullptr, 16);
+  // An invite code entered on the Setup page of a device that's set up already
+  // (say, one removed from its group): until the code works, behave like a
+  // device that isn't set up yet, which joins with it. The old settings stay
+  // in flash, so if the code doesn't work, a restart goes back to them.
+  joiningNewGroup = cfg.ok && inviteCode[0] && HAVE_SERVER_CONFIG;
+  if (joiningNewGroup) cfg.ok = false;
 }
 
 void saveWifiList() {
@@ -1707,6 +1721,8 @@ const char *applyConfigJson(const char *json, bool fromInvite) {
   if (!strstr(ca, "BEGIN CERTIFICATE")) return "missing certificate";
 
   prefs.begin("heartlink", false);
+  // A new group: unread hearts from the old one's devices don't mean anything there
+  if (prefs.getString("group", "") != group) prefs.remove("unread");
   prefs.putString("name", name);
   prefs.putString("group", group);
   prefs.putString("gname", doc["groupName"] | "");
@@ -2594,8 +2610,10 @@ bool linkUpdate(unsigned long now) {
 }
 
 // ---- Joining with an invite code ------------------------------------------------
-// A device that isn't set up yet, given Wi-Fi and an invite code on its setup
-// page, fetches its settings from your server by itself. The admin panel left
+// A device that isn't set up yet, given Wi-Fi and an invite code on its Setup
+// page, fetches its settings from your server by itself. So does a device that
+// is set up, given a new invite code there ("Join a group"): it leaves its
+// group for the code's one. The admin panel left
 // them there, encrypted with a key made from the code (PBKDF2-HMAC-SHA256, then
 // AES-256-GCM), on a topic named after a hash of the code. The shared
 // "heartlink-enroll" login may only read the topic named by its client id, so
@@ -2716,8 +2734,9 @@ void onEnrollEvent(void *, esp_event_base_t, int32_t id, void *data) {
   }
 }
 
-// Starts joining with the invite code from the setup page. Returns false when
+// Starts joining with the invite code from the Setup page. Returns false when
 // there's nothing to do (already set up, no code or Wi-Fi, no server settings).
+// (A device joining a new group counts as not set up: see loadConfig().)
 bool enrollBegin() {
 #if HAVE_SERVER_CONFIG
   if (cfg.ok || !inviteCode[0] || cfg.wifiCount == 0) return false;
@@ -2740,7 +2759,6 @@ bool enrollBegin() {
   mc.credentials.authentication.password = HL_ENROLL_PASS;
   mc.buffer.size = sizeof enrollBuf;   // the settings arrive in one piece (the default is 1 KB)
   mc.session.keepalive = 30;
-  mc.buffer.size = 4096;   // a firmware file arrives in pieces this big
   enrollMqtt = esp_mqtt_client_init(&mc);
   if (!enrollMqtt) return false;
   esp_mqtt_client_register_event(enrollMqtt, MQTT_EVENT_ANY, onEnrollEvent, nullptr);
@@ -2751,6 +2769,21 @@ bool enrollBegin() {
 #else
   return false;
 #endif
+}
+
+// The code didn't work. A device that was joining a new group forgets the
+// code, so a restart takes it back to its own group (holding BOOT for 5 s
+// opens the Setup page, to enter the code again).
+// (`why` is an EnrollState; the Arduino IDE puts this function's prototype
+// above the enum, so it can't say so.)
+void enrollFailed(uint8_t why) {
+  enrollState = (EnrollState)why;
+  if (!joiningNewGroup) return;
+  inviteCode[0] = 0;
+  prefs.begin("heartlink", false);
+  prefs.remove("invite");
+  prefs.end();
+  Serial.println("Invite: the code didn't work. Restart to stay in my group.");
 }
 
 // Call every loop() while joining
@@ -2766,7 +2799,7 @@ void enrollPoll(unsigned long now) {
     const char *error = decryptInvite(enrollBuf, inviteCode, json) ? applyConfigJson(json.c_str(), true) : "can't decrypt";
     if (error) {
       Serial.printf("Invite: settings didn't work (%s)\n", error);
-      enrollState = ENROLL_BAD;
+      enrollFailed(ENROLL_BAD);
     } else {
       Serial.println("Invite: all set! Restarting");
       enrollState = ENROLL_DONE;
@@ -2774,7 +2807,7 @@ void enrollPoll(unsigned long now) {
     }
     enrollLen = -1;
   }
-  if (enrollState == ENROLL_WAITING && now - enrollSinceMs > 15000) enrollState = ENROLL_NOT_FOUND;
+  if (enrollState == ENROLL_WAITING && now - enrollSinceMs > 15000) enrollFailed(ENROLL_NOT_FOUND);
 }
 
 bool enrolling() {
@@ -2815,11 +2848,13 @@ void enrollText(unsigned long now, const char *&heading, const char *&detail) {
       break;
     case ENROLL_NOT_FOUND:
       heading = "Code not found";
-      detail = "Check the invite code: hold BOOT 5 s to enter it again.";
+      detail = joiningNewGroup ? "Hold BOOT 5 s to enter it again, or restart me to stay in my group."
+                               : "Check the invite code: hold BOOT 5 s to enter it again.";
       break;
     case ENROLL_BAD:
       heading = "That didn't work";
-      detail = "Ask for a new invite code, then hold BOOT 5 s.";
+      detail = joiningNewGroup ? "Ask for a new invite code, or restart me to stay in my group."
+                               : "Ask for a new invite code, then hold BOOT 5 s.";
       break;
     default:
       break;
@@ -2828,14 +2863,16 @@ void enrollText(unsigned long now, const char *&heading, const char *&detail) {
 // ==== LINK END ====
 
 // ==== PORTAL START ====
-// The Wi-Fi setup page, for whoever owns the device (say, a gift). The device
+// The Setup page, for whoever owns the device (say, a gift). The device
 // starts its own Wi-Fi network, "HeartLink-XXXX", protected by a password
 // shown on its screen, along with a QR code that phones' cameras understand.
 // Joining it on a phone opens a page to choose the home Wi-Fi network and
 // enter its password; a device that isn't set up yet also asks for its invite
 // code (from the admin panel). A device that is set up lists the networks it
 // knows (up to MAX_WIFI): its owner can add several and remove old ones, then
-// taps Done, and the device restarts and joins whichever is in range.
+// taps Done, and the device restarts and joins whichever is in range. It
+// can also "Join a group" with a new invite code: that moves it to the code's
+// group, or adds it back to a group it was removed from (see portalJoin()).
 // It opens by itself when a device knows no Wi-Fi network yet (or isn't set
 // up), and when BOOT is held for 5 seconds. It closes 10 minutes after it was
 // last used, and the device restarts.
@@ -2888,7 +2925,7 @@ const char PORTAL_STYLE[] =
   ".muted{color:#666;font-size:.9em}.note{background:#e8f6ec;padding:.6em .8em;border-radius:8px}"
   ".saved{display:flex;align-items:center;justify-content:space-between;gap:.5em;padding:.4em 0;border-bottom:1px solid #eee}"
   ".saved form{margin:0}.saved button{margin:0;padding:.4em .8em;background:#666}"
-  ".done{background:#1f7a3d}"
+  ".done{background:#1f7a3d}.grey{background:#666}"
   ".faces{display:grid;grid-template-columns:repeat(auto-fill,minmax(6.6em,1fr));gap:.5em}"
   ".faces button{margin:0;padding:.4em .2em;background:#000;color:#eee;border:3px solid #000;border-radius:12px;"
   "font-size:.8em;display:flex;flex-direction:column;align-items:center;gap:.2em}.faces .on{border-color:#ff4d7a}</style>";
@@ -2896,7 +2933,7 @@ const char PORTAL_STYLE[] =
 void portalSendPage(const String &body) {
   portalUntil = millis() + PORTAL_OPEN_MS;   // someone's using it: keep it open
   web->send(200, "text/html; charset=utf-8",
-            String("<!doctype html><title>Heart Link Wi-Fi</title>") + PORTAL_STYLE + body);
+            String("<!doctype html><title>Heart Link setup</title>") + PORTAL_STYLE + body);
 }
 
 // The heartfaces to choose from: tapping one chooses it straight away
@@ -2910,11 +2947,34 @@ String portalFaces() {
   return html + "</form>";
 }
 
+// "Join a group": a device that's set up already can move to another group (or
+// back into one it was removed from) with an invite code from the admin panel
+String portalJoin() {
+  if (!HAVE_SERVER_CONFIG) return "";   // set up without your own server: no invite codes
+  String html = "<h2 id=join>Join a group</h2>";
+  if (joiningNewGroup && inviteCode[0]) {   // (a code that didn't work is forgotten: see enrollFailed())
+    String code = String(inviteCode).substring(0, 4);
+    html += "<p class=note>Joining a new group with code <b>" + htmlEscape(code.c_str()) + "-...</b>. Its screen says how "
+            "it's going.</p><form method=post action=/join><input type=hidden name=cancel value=1>"
+            "<button class=grey>Stop: stay in my group</button></form><p class=muted>Or enter another code:</p>";
+  } else {
+    String group = "its group";
+    if (cfg.groupName[0]) group = "<b>" + htmlEscape(cfg.groupName) + "</b>";
+    html += "<p class=muted>Got an invite code from the admin panel? It moves <b>" + htmlEscape(cfg.name) +
+            "</b> into that group, and it leaves " + group + ". Use it to add a device back after it was removed. "
+            "Its Wi-Fi networks and heartface are kept.</p>";
+  }
+  if (cfg.wifiCount == 0) return html + "<p class=muted>Add a Wi-Fi network first: it needs one to join.</p>";
+  return html + "<form method=post action=/join><label for=c>Invite code</label><input id=c name=c required maxlength=20 "
+                "autocapitalize=characters autocomplete=off placeholder='XXXX-XXXX-XXXX'><button>Join</button></form>";
+}
+
 void portalHandleRoot() {
   String body = "<h1>&#9829; Heart Link setup</h1>";
   if (portalNote.length()) body += "<p class=note>" + portalNote + "</p>";
   portalNote = "";
-  if (cfg.ok) {
+  bool setUp = cfg.ok || joiningNewGroup;
+  if (setUp) {
     body += "<p><b>" + htmlEscape(cfg.name) + "</b> joins whichever of these networks is in range, and moves "
             "between them by itself.</p>";
     if (cfg.wifiCount) {
@@ -2950,7 +3010,7 @@ void portalHandleRoot() {
   }
   body += "<form method=post action=/save><label for=s>Network name</label><input id=s name=s maxlength=32 required>"
           "<label for=p>Password</label><input id=p name=p type=password maxlength=63>";
-  if (cfg.ok) {
+  if (setUp) {
     if (cfg.wifiCount >= MAX_WIFI) {
       body += "<p class=muted>The list is full: adding a network forgets " + htmlEscape(cfg.wifi[MAX_WIFI - 1].ssid) +
               ".</p>";
@@ -2959,6 +3019,7 @@ void portalHandleRoot() {
     if (cfg.wifiCount) {
       body += "<form method=post action=/done><button class=done>Done: connect now</button></form>";
     }
+    body += portalJoin();
   } else {
     body += "<label for=c>Invite code</label><input id=c name=c required maxlength=20 autocapitalize=characters "
             "autocomplete=off placeholder='XXXX-XXXX-XXXX'><button>Save and connect</button></form>";
@@ -2990,7 +3051,7 @@ void portalHandleSave() {
     portalSendPage("<h1>Hmm</h1><p>Wi-Fi passwords have at least 8 characters. <a href=/>Try again</a>.</p>");
     return;
   }
-  if (!cfg.ok) {
+  if (!cfg.ok && !joiningNewGroup) {
     char code[24];
     if (normalizeInvite(web->arg("c").c_str(), code, sizeof code) != INVITE_LENGTH) {
       portalSendPage("<h1>Hmm</h1><p>That invite code doesn't look right: it has 12 letters and digits, like "
@@ -3008,6 +3069,39 @@ void portalHandleSave() {
   // Set up already: back to the list, to add more networks, until Done
   rememberWifi(ssid.c_str(), pass.c_str());
   portalBackToList("Saved <b>" + htmlEscape(ssid.c_str()) + "</b>. Add another network, or tap Done.", "/");
+}
+
+// "Join a group" (see portalJoin): saves the code and restarts, to join with it
+// (or, with cancel=1, forgets the code and restarts into its own group)
+void portalHandleJoin() {
+  if (!cfg.ok && !joiningNewGroup) {   // not set up: the first form takes the code
+    portalRedirect();
+    return;
+  }
+  if (web->arg("cancel") == "1") {
+    prefs.begin("heartlink", false);
+    prefs.remove("invite");
+    prefs.end();
+    portalRestart("<h1>Staying put &#9829;</h1><p>Your Heart Link is restarting, in its own group. You can close "
+                  "this page.</p>");
+    return;
+  }
+  char code[24];
+  if (normalizeInvite(web->arg("c").c_str(), code, sizeof code) != INVITE_LENGTH) {
+    portalSendPage("<h1>Hmm</h1><p>That invite code doesn't look right: it has 12 letters and digits, like "
+                   "7KQ2-9XWM-4HTB. <a href=/#join>Try again</a>.</p>");
+    return;
+  }
+  if (cfg.wifiCount == 0) {
+    portalSendPage("<h1>Hmm</h1><p>Add a Wi-Fi network first: it needs one to join. <a href=/>Back</a>.</p>");
+    return;
+  }
+  prefs.begin("heartlink", false);
+  prefs.putString("invite", code);
+  prefs.end();
+  portalRestart("<h1>Joining &#9829;</h1><p>Your Heart Link is restarting to join the group with this code. Its "
+                "screen says how it goes. If the code doesn't work, restart it to stay in its own group. You can close "
+                "this page.</p>");
 }
 
 void portalHandleForget() {
@@ -3102,12 +3196,13 @@ void portalStart(unsigned long now) {
   web->on("/", HTTP_GET, portalHandleRoot);
   web->on("/save", HTTP_POST, portalHandleSave);
   web->on("/forget", HTTP_POST, portalHandleForget);
+  web->on("/join", HTTP_POST, portalHandleJoin);
   web->on("/done", HTTP_POST, portalHandleDone);
   web->on("/face", HTTP_POST, portalHandleFace);
   web->on("/face.bmp", HTTP_GET, portalHandleFaceImage);
   web->onNotFound(portalRedirect);
   web->begin();
-  Serial.printf("Wi-Fi setup: join %s (password %s), then open http://192.168.4.1\n", apName, apPass);
+  Serial.printf("Setup page: join %s (password %s), then open http://192.168.4.1\n", apName, apPass);
 }
 
 void portalPoll(unsigned long now) {
@@ -3115,7 +3210,7 @@ void portalPoll(unsigned long now) {
   dns->processNextRequest();
   web->handleClient();
   if ((long)(now - portalUntil) >= 0 && !restartAtMs) {
-    Serial.println("Wi-Fi setup closed");
+    Serial.println("Setup page closed");
     restartAtMs = now + 100;   // a restart puts the radio back exactly as it was
   }
 }
@@ -3599,9 +3694,9 @@ bool lastButton = false;
 unsigned long buttonChangedMs = 0;
 unsigned long pressStartMs = 0;   // when BOOT went down
 bool pressWoke = false;           // that press only woke the screen
-bool pressUsed = false;           // that press opened Wi-Fi setup
+bool pressUsed = false;           // that press opened the Setup page
 const unsigned long SHORT_PRESS_MS = 1000;      // shorter than this: send a heart
-const unsigned long HOLD_FOR_SETUP_MS = 5000;   // hold this long: Wi-Fi setup
+const unsigned long HOLD_FOR_SETUP_MS = 5000;   // hold this long: the Setup page
 unsigned long lastActivity = 0;
 uint8_t brightness = 0;
 bool screenAsleep = false;   // the screen chip is asleep (it is while the screen is off)
@@ -3727,7 +3822,7 @@ void loop() {
   delay(brightness == 0 ? REST_DARK_MS : REST_MS);
   unsigned long now = millis();
   provisioningPoll(now);   // the admin panel, over USB
-  portalPoll(now);         // the Wi-Fi setup page, when it's open
+  portalPoll(now);         // the Setup page, when it's open
   enrollPoll(now);         // joining with an invite code
 
   if (linkUpdate(now)) {
@@ -3761,7 +3856,7 @@ void loop() {
     fingerDown = down;
   }
 
-  // BOOT: a short press sends a heart; holding it for 5 s opens Wi-Fi setup
+  // BOOT: a short press sends a heart; holding it for 5 s opens the Setup page
   bool pressed = digitalRead(BOOT_BTN) == LOW;
   if (pressed != lastButton && now - buttonChangedMs > 40) {   // (ignoring contact bounce)
     lastButton = pressed;
@@ -3839,7 +3934,7 @@ void loop() {
   v.apPass = apPass;
   v.qr = qrModules;
   v.qrSize = qrSize;
-  v.inviteSetup = !cfg.ok;
+  v.inviteSetup = !cfg.ok && !joiningNewGroup;
   enrollText(now, v.enrollHeading, v.enrollDetail);
   char updateText[64];
   if (cfg.ok && !portalActive && updating()) {   // a firmware update is on its way in
