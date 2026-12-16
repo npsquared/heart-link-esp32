@@ -140,7 +140,7 @@ print("HL CONFIG " + base64.b64encode(json.dumps(settings).encode()).decode())
 EOF
 ```
 
-You can leave out `wifi`: the device then opens its Wi-Fi setup page by itself after it restarts, and you add networks
+You can leave out `wifi`: the device then opens its Setup page by itself after it restarts, and you add networks
 with a phone (scan the QR code on its screen).
 
 ## 6. Send the settings to the device
@@ -169,7 +169,7 @@ password in the broker's console).
 
 ## Changing settings later
 
-- **Wi-Fi:** hold **BOOT** for 5 seconds and use the Wi-Fi setup page, as with your own server.
+- **Wi-Fi:** hold **BOOT** for 5 seconds and use the Setup page, as with your own server.
 - **Anything else** (name, group, broker, password): send a new settings line, as in step 6.
 - **Start again:** send `HL FORGET` in the Serial Monitor. The device forgets its settings and shows
   **Not set up yet**.

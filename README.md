@@ -41,7 +41,7 @@ server. It lives in [Esp32Display](https://github.com/npsquared/Esp32Display).
    | USB CDC On Boot | Enabled | `Serial.println` output goes over USB to the Serial Monitor |
    | Flash Size | 16MB (128Mb) | Matches the board's storage chip |
    | PSRAM | OPI PSRAM | The frame for the screen only fits in the extra 8MB of RAM |
-   | Partition Scheme | 16M Flash (3MB APP/9.9MB FATFS) | With Wi-Fi, encryption, the server connection and the Wi-Fi setup page, the sketch is bigger than the default layout allows |
+   | Partition Scheme | 16M Flash (3MB APP/9.9MB FATFS) | With Wi-Fi, encryption, the server connection and the Setup page, the sketch is bigger than the default layout allows |
 
 Then open `heart_link_amoled/heart_link_amoled.ino` and click **Upload** (→). Logs appear in
 **Tools → Serial Monitor** at 115200 baud. With two boards plugged in, each shows up as its own port, so check the
@@ -59,7 +59,7 @@ port before each upload. You don't need any of the libraries from Waveshare's re
    for every device: nothing personal is compiled in. The server set-up writes `heartlink_server.h` (your server's
    address and certificate) into the sketch folder, and the sketch includes it; git ignores it. Running Mosquitto somewhere else? Copy
    [`heartlink_server.example.h`](heart_link_amoled/heartlink_server.example.h) to `heartlink_server.h` and fill it in.
-   A new device shows its **Wi-Fi setup** screen.
+   A new device shows its **Set me up** screen.
 3. **Put each device in a group**, in the admin panel, one of two ways:
    - **Add device**, over USB, for devices you keep: it gets a name (shown on the others), its group's secret key
      and its own login for your server. You can preload your Wi-Fi networks too.
@@ -76,7 +76,7 @@ port before each upload. You don't need any of the libraries from Waveshare's re
   **Delivered**, **All 3 got it**, **2 of 3 got it**, or **Not delivered**.
 - **When a heart arrives:** the heart beats for 6 seconds, the message blinks with **from <name>** under it, and
   the speaker plays a little music-box chime (C-E-G, even with the screen off).
-- **Heartfaces:** pick how your heart looks on the setup page (hold **BOOT** 5 s): the classic red heart, or one
+- **Heartfaces:** pick how your heart looks on the Setup page (hold **BOOT** 5 s): the classic red heart, or one
   of 17 others, from Cutie, Lovestruck and Too cool to Starry night, Love bug, Angel, Santa hat and Pumpkin. Your
   face shows on your device, and when you send a heart, the others' hearts flip over to your face for 4 seconds,
   then back to their own. Older devices (and the stick) show the classic heart and send it.
@@ -91,11 +91,16 @@ port before each upload. You don't need any of the libraries from Waveshare's re
   server) or **searching** (grey). On battery, it usually says **online** even next to another device: see
   [Battery life](#battery-life). With one other device it shows its name, for example "Sam nearby"; with more,
   counts, for example "2 of 3 online".
-- **Wi-Fi setup:** hold **BOOT** for 5 seconds to open the Wi-Fi setup page again (moving house, new router,
-  adding a phone hotspot). The screen shows a QR code: point a phone's camera at it to join the device's setup
+- **Setup page:** hold **BOOT** for 5 seconds to open the Setup page again (moving house, new router,
+  adding a phone hotspot, a new heartface, or a new group). The screen shows a QR code: point a phone's camera at it to join the device's setup
   Wi-Fi, and the page opens. It lists the networks the device knows (up to 6): **Add** new ones, **Remove** old
   ones, then tap **Done**, and the device restarts and joins whichever is in range. Nothing else is lost: its name,
   group and server login stay as they were.
+- **Join a group (or rejoin one):** on the Setup page, **Join a group** takes an invite code from the admin panel
+  (**Invite devices**). The device restarts, collects its new settings from your server, and moves into that
+  group; its Wi-Fi networks and heartface are kept. This is also how a device that was removed from its group gets
+  back in, without a USB cable. If the code doesn't work, the screen says so, and restarting the device keeps it in
+  its old group.
 - **Several Wi-Fi networks:** the device moves between its networks by itself, with no restart: when the network
   it's on goes away, it joins the strongest of its other networks in range (say, home Wi-Fi, then your phone's
   hotspot in the car, then the office Wi-Fi). Networks must be 2.4 GHz.
@@ -128,7 +133,7 @@ At the top of the sketch:
 | `CPU_MHZ` | Processor speed: `160` (the default), or `240` for the fastest animation at some cost in battery. |
 | `BOARD_VERSION` | Leave at `0`. See the note below. |
 
-The device's name, group and Wi-Fi aren't settings in the sketch: the admin panel and the Wi-Fi setup page store
+The device's name, group and Wi-Fi aren't settings in the sketch: the admin panel and the Setup page store
 them on the device.
 
 There are two versions of the board with different screen and touch chips: the original (SH8601 + FT3168) and V2
@@ -215,7 +220,7 @@ tools/preview/preview.sh heart_link_amoled/heart_link_amoled.ino 0 1 2 3 4 5 6 7
 It renders the code between the `==== SCENE START` and `==== SCENE END` markers and expects a
 `drawScene(float value, bool showText)` function there. `PREVIEW` is defined while previewing, and the sketch uses
 each frame's `value` to pick a screen: `0` waiting, `1` just sent, `2` a heart arriving, `3` searching, `4` not set
-up yet, `5` Wi-Fi setup with its QR code, `6` an invite code not found, `7` can't reach the server, `8` the chime
+up yet, `5` the Setup page with its QR code, `6` an invite code not found, `7` can't reach the server, `8` the chime
 just muted, `9` the device held sideways with the heart still swinging round, `12` a heart arriving with the
 sender's heartface, and `200` + n heartface n. Needs `g++`, `curl` and Python with
 Pillow (`pip install pillow`).

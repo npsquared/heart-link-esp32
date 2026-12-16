@@ -141,7 +141,7 @@ the original board (SH8601 screen); 0x15 means V2 (CO5300 screen, column offset 
 The sketch has three sections that don't depend on the board, so another board's sketch can reuse them (the stick
 sketch in Esp32Display started from them): **LINK TYPES** (near the top, because the Arduino IDE declares every
 function before the first function definition, and those declarations need the types), **LINK** (settings, USB
-set-up, invite codes, signing, peers, radio, MQTT, Wi-Fi) and **PORTAL** (the Wi-Fi setup page and its QR code).
+set-up, invite codes, signing, peers, radio, MQTT, Wi-Fi) and **PORTAL** (the Setup page and its QR code).
 Everything else is the board's UI. The folder also carries Project Nayuki's `qrcodegen` (MIT), and, made by
 `setup-server.ps1` and ignored by git, `heartlink_server.h`: the server's address, CA certificate and invite login.
 Without that file the sketch still builds, and devices can only be set up over USB.
@@ -181,7 +181,7 @@ Design choices:
 - **Nothing slow runs on the UI core.** Network scans, TLS handshakes and audio run in background tasks. Messages
   reach `loop()` through a FreeRTOS queue; signature checks and all state changes happen in `loop()`, so there's no
   shared state to lock.
-- **Settings live in flash** (`Preferences`, see section 2), written by `provisioningPoll()` and the setup page; the
+- **Settings live in flash** (`Preferences`, see section 2), written by `provisioningPoll()` and the Setup page; the
   message counter is also kept there.
 - **Peers are learned, not configured.** A device keeps a table of up to 16 other devices, filled from radio
   messages (HELLO every second) and from the broker's retained statuses. That's why adding a device to a group
@@ -264,7 +264,14 @@ sequenceDiagram
 - **The device's states** on screen: "Connecting to Wi-Fi", "Reaching the server", "Collecting my settings",
   "All set!". If it can't connect, it says why ("Server name not found" with the name, "No answer from the server",
   "Not my server", "The server refused my login") and keeps trying. No settings within 15 s of subscribing shows **Code not found**; settings that don't decrypt or check
-  out show **That didn't work**. Either way, holding BOOT 5 s reopens the setup page.
+  out show **That didn't work**. Either way, holding BOOT 5 s reopens the Setup page.
+- **Joining from a set-up device.** A device that's set up already shows **Join a group** on its Setup page. A code
+  entered there is stored as `invite`, and the device restarts. At start-up, a set-up device with a stored code
+  behaves as if it weren't set up (`joiningNewGroup`, in `loadConfig()`), so it runs the same enrolment; its old
+  settings stay in flash until the new ones arrive and overwrite them. If the code fails (**Code not found** or
+  **That didn't work**), it forgets the code, so restarting puts it back in its old group. This is how a device
+  removed in the panel (its login deleted) gets back into a group without USB. Moving to a new group also clears
+  its unread hearts, since they're from the old group's devices.
 - **One use.** When the device's own login first publishes a status, the panel clears the retained settings. Cancel
   in the panel deletes the login and the settings.
 
@@ -282,7 +289,7 @@ sequenceDiagram
   O->>Ph: scan the QR code with the camera<br/>(a standard Wi-Fi QR code: network + password)
   Ph->>D: join HeartLink-XXXX
   Ph->>D: any web address (captive portal: DNS answers everything)
-  D-->>Ph: setup page: networks nearby, name + password form<br/>(+ invite code, if not set up)
+  D-->>Ph: setup page: networks nearby, name + password form<br/>(+ invite code: in the form if not set up,<br/>under Join a group if set up)
   O->>Ph: choose home Wi-Fi, enter its password (and code)
   Ph->>D: POST /save
   D->>D: store it first in the Wi-Fi list, restart
@@ -429,7 +436,7 @@ stateDiagram-v2
 `WiFiMulti` joins the strongest stored network in range. When that network goes away, the Wi-Fi task scans again
 and joins another, with no restart. Arduino's built-in auto-reconnect is **off**: it only retries the network that
 disappeared and keeps the driver too busy to scan, so a device couldn't move from home Wi-Fi to a hotspot without a
-restart. While the setup page is open, the Wi-Fi task pauses.
+restart. While the Setup page is open, the Wi-Fi task pauses.
 
 ### 7.7 Firmware updates over the internet
 
@@ -559,7 +566,7 @@ flowchart LR
 | Secrets in git | Nothing personal is in the repo; device settings live in device flash, server secrets in `C:\ProgramData\HeartLink`. `heartlink_server.h` (server address, CA, invite login) is generated into the sketch folders and git-ignored |
 | Someone with a sketch build (the invite login) | It can only subscribe to `heartlink/enroll/<its own client id>`. To find an invite it must guess a 60-bit code; to read one it needs the code (PBKDF2, 10 000 rounds, then AES-256-GCM). It can't publish anything |
 | A lost or intercepted gift card | Its code is one-use: cancel it in the panel before it's used. Once used, the settings are deleted from the broker and the code is worthless |
-| The setup page | WPA2 network with a per-device 8-digit password shown only on the device's screen; open for 10 minutes at a time |
+| The Setup page | WPA2 network with a per-device 8-digit password shown only on the device's screen; open for 10 minutes at a time |
 
 ## 10. Failure modes
 

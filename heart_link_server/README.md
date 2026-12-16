@@ -151,7 +151,7 @@ PC.
 | Move a device to another group | Add it to the other group, the same way. It leaves its old group. |
 | Check a group | Each device shows Online, Offline (with when it was last seen) or Not connected yet. |
 | Test a group | **Send test heart**: every device in the group beats and shows "from Admin". The activity list shows who confirmed it. |
-| Remove a device | **Remove**. It's disconnected and can't log in again, until you add it to a group again (over USB, or with a new invite code after erasing it, see step 5). |
+| Remove a device | **Remove**. It's disconnected and can't log in again, until you add it to a group again (over USB, or with a new invite code: on its Setup page, hold BOOT 5 s, then **Join a group**). |
 | Delete a group | **Delete group**. All its devices are removed. |
 | See it on a Box Home screen | **Box display**, at the top. See [On a Box Home screen](#on-a-box-home-screen). |
 

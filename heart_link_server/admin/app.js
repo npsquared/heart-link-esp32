@@ -12,7 +12,7 @@
 //     groups' and devices' names, without keys. A view-only login reads it, with
 //     the status and activity topics, from anywhere.
 // Devices are set up over USB with Web Serial (Edge / Chrome), or with an
-// invite code that the device's owner types into its Wi-Fi setup page.
+// invite code that the device's owner types into its Setup page.
 'use strict';
 
 const DYNSEC = '$CONTROL/dynamic-security/v1';
@@ -931,7 +931,7 @@ async function wizardSetup() {
     if (online) step.ok(`${name} is online`);
     else step.ok(wifi.length || dev.wifiCount
       ? 'Not online yet: check its Wi-Fi. It still works by radio with nearby devices.'
-      : 'Done. It has no Wi-Fi yet: it will show its Wi-Fi setup page on its screen.');
+      : 'Done. It has no Wi-Fi yet: it will show its Setup page on its screen.');
     log(`Added ${name} to "${g.name}"`);
   } catch (e) {
     step?.fail('Failed: ' + e.message);
@@ -958,7 +958,7 @@ function waitFor(cond, ms) {
 // ---------------------------------------------------------------- invite devices
 // For devices you give away: no USB needed. Each device gets its own login, made
 // now, and an invite code. Its settings wait on the server, encrypted with the
-// code, until the device's new owner types the code into its Wi-Fi setup page.
+// code, until the device's new owner types the code into its Setup page.
 function inviteRow(name = '') {
   const row = h('div', { class: 'invite-row' },
     h('input', { placeholder: 'Name, e.g. Sam', value: name, maxlength: 15, 'aria-label': 'Device name' }),
@@ -1021,7 +1021,7 @@ function showGiftCards(g, devices) {
     h('div', { class: 'gift-head' }, h('span', { class: 'logo', 'aria-hidden': 'true' }, '♥'), ' Heart Link'),
     h('p', { class: 'gift-for' }, `For ${d.name}`, h('span', {}, ` · ${g.name}`)),
     h('ol', {},
-      h('li', {}, 'Plug in your Heart Link. Its screen shows "Wi-Fi setup" and a QR code.'),
+      h('li', {}, 'Plug in your Heart Link. Its screen shows "Set me up" and a QR code.'),
       h('li', {}, 'Point your phone\'s camera at the QR code and join the network it offers ' +
         '(or join the network named on the screen, with the password shown).'),
       h('li', {}, 'A page opens (or go to 192.168.4.1). Choose your home Wi-Fi, type its password and this code:')),
