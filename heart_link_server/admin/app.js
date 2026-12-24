@@ -449,7 +449,7 @@ function renderGroup(g) {
     const board = s?.board || d.board;
     return h('tr', {},
       h('td', {}, h('strong', {}, d.name)),
-      h('td', {}, board === 'amoled' ? 'AMOLED' : board === 'stick' ? 'Stick' : board || '-'),
+      h('td', {}, board ? boardName(board) : '-'),
       h('td', {}, s?.fw || '-', s?.update && h('div', { class: 'fw-note' }, s.update)),
       h('td', {}, h('span', { class: 'state ' + cls }, h('span', { class: 'dot' }), label)),
       h('td', { class: 'mono' }, pending ? formatInvite(d.invite.code) : s?.id || d.id),
@@ -584,7 +584,7 @@ async function sendTestHeart(g) {
 const FW_FIRST_REMOTE = '2.4.0';   // the first firmware that can update itself
 const FW_MAX_SIZE = 0x300000;      // one app slot in "16M Flash (3MB APP/9.9MB FATFS)"
 
-const boardName = (b) => (b === 'amoled' ? 'AMOLED' : b === 'stick' ? 'Stick' : b);
+const boardName = (b) => (b === 'amoled' ? 'AMOLED' : b === 'stick' ? 'Stick' : b === 'sticky' ? 'Sticky' : b);
 
 function fwTopics(gid, board) {
   return { offer: `heartlink/v2/${gid}/admin/update/${board}`, image: `heartlink/v2/${gid}/admin/firmware/${board}` };
@@ -858,7 +858,7 @@ async function wizardConnect() {
     const current = dev.group ? (state.groups.get(dev.group)?.name || dev.group) : 'not set up';
     $('#devInfo').replaceChildren(
       h('dt', {}, 'Device id'), h('dd', { class: 'mono' }, dev.id),
-      h('dt', {}, 'Board'), h('dd', {}, dev.board === 'amoled' ? 'AMOLED' : 'Stick'),
+      h('dt', {}, 'Board'), h('dd', {}, boardName(dev.board) || 'Stick'),
       h('dt', {}, 'Firmware'), h('dd', {}, dev.fw || '?'),
       h('dt', {}, 'Currently in'), h('dd', {}, current),
       h('dt', {}, 'Wi-Fi networks'), h('dd', {}, String(dev.wifiCount ?? 0)));
