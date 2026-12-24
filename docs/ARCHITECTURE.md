@@ -364,10 +364,18 @@ ahead of use.
 | `heartlink/v2/<gid>/admin/firmware/<board>` | the firmware file (`.ino.bin`, up to 3 MB) | QoS 1, **retained** | the admin panel |
 | `heartlink/enroll/<enroll id>` | `{"v":1,"iv":…,"ct":…}`: AES-256-GCM settings (base64) | QoS 1, **retained** | the admin panel, for an invite; cleared once used or cancelled |
 | `heartlink/v2/directory` | `{"v":1,"at":…,"groups":[{"gid":…,"name":…,"devices":[{"id":…,"name":…,"board":…,"invite":…}]}]}`: names only, no keys | QoS 1, **retained** | the admin panel, on connect and after every change; read by Box Home screens |
+| `heartlink/v2/<gid>/<device>/note` | `NoteMsg`: a note, or "got it", between Stickies (see [nudge-notes](https://github.com/npsquared/nudge-notes), `sticky_notes/link.h`) | QoS 1 | a Sticky (board `sticky`) |
 
 `<device>` is the device's login. Each device subscribes to `heartlink/v2/<gid>/+/msg` and `…/+/status`. Its
 client id and username are its login: its device id, or for an invited device a random `hi…` name; the status's
 `id` field always carries the real device id. Keepalive 30 s, clean session. The admin panel subscribes to `heartlink/v2/+/+/…` to show everything.
+
+**Stickies** (Seeed reTerminal Sticky, firmware in [nudge-notes](https://github.com/npsquared/nudge-notes)) join a group
+with an invite code like any device, and use it to send each other notes on `…/note`. They sleep most of the time,
+so each keeps a **persistent session** (clean session off, QoS 1 subscription to `heartlink/v2/<gid>/+/note`): the
+broker holds the notes sent while a Sticky is away and hands them over when it next connects. The broker keeps
+sessions on disk (`persistence true`), so they survive a restart of the PC, and forgets a session that hasn't
+connected for 30 days. Stickies don't take part in hearts.
 
 ### 7.4 Delivering a heart to the group
 
@@ -589,8 +597,8 @@ flowchart LR
 
 ## 11. Known limitations and future work
 
-- **No store-and-forward.** A heart sent while a device is offline is lost. A persistent session plus a "you missed
-  N hearts" screen would fix that.
+- **No store-and-forward for hearts.** A heart sent while a device is offline is lost. The Stickies' notes already
+  use a persistent session (section 7.3); the same plus a "you missed N hearts" screen would fix that for hearts.
 - **Group-key revocation.** Removing a device revokes its server login, but not its knowledge of the group key.
   Key rotation would need every remaining device to be set up again; a panel action for that is possible.
 - **Shared radio channel.** Devices on different Wi-Fi networks can't hear each other's radio (the internet route
