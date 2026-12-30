@@ -3,13 +3,15 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#1e1b24" media="(prefers-color-scheme: dark)">
   <title>Heart Link Admin</title>
   <link rel="icon" href="favicon.ico">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <header class="topbar">
-    <div class="brand"><span class="logo" aria-hidden="true">&#9829;</span> Heart Link Admin</div>
+    <div class="brand"><span class="logo" aria-hidden="true">&#9829;</span> <span>Heart Link<span class="brand-sub"> Admin</span></span></div>
     <div class="topbar-right">
       <button class="ghost small" id="boxBtn" disabled title="Show these groups on a Box Home screen">Box display</button>
       <div class="conn" id="conn"><span class="dot"></span><span id="connText">Connecting&hellip;</span></div>
@@ -23,8 +25,12 @@
         <button class="primary" id="newGroupBtn" disabled>New group</button>
       </div>
       <p class="hint">A group is a set of devices that send hearts to each other, and only to each other. Each group
-        has its own secret key. Add a device by plugging it into this PC with a USB cable, or invite devices you give
-        away: their new owners type an invite code into the device's Setup page.</p>
+        has its own secret key.
+        <span class="usb-only">Add a device by plugging it into this PC with a USB cable, or invite devices you give
+        away: their new owners type an invite code into the device's Setup page.</span>
+        <span class="no-usb-only">Invite devices you give away: their new owners type an invite code into the
+        device's Setup page. Adding a device over USB works only on a computer, in Microsoft Edge or Google
+        Chrome.</span></p>
       <div id="groups" class="groups"><p class="empty">Loading&hellip;</p></div>
     </section>
 
@@ -62,8 +68,8 @@
           <h3>1. Connect the device</h3>
           <p>Plug the device into this PC with a USB cable. Close the Arduino IDE (only one program can use the
             port at a time), then choose the device's port: it's usually called "USB JTAG/serial debug unit".</p>
-          <p class="warn" id="serialUnsupported" hidden>This browser can't talk to USB devices. Open this page in
-            Microsoft Edge or Google Chrome.</p>
+          <p class="warn" id="serialUnsupported" hidden>This browser can't talk to USB devices. Open this page on a
+            computer, in Microsoft Edge or Google Chrome.</p>
           <button class="primary" id="connectBtn">Choose USB port</button>
           <p class="status" id="connectStatus"></p>
         </li>

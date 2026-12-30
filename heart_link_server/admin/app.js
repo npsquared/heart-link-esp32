@@ -26,6 +26,10 @@ const DIRECTORY_TOPIC = 'heartlink/v2/directory';
 const BOX_PREFS_KEY = 'heartlink.boxAddress';
 const INVITE_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'; // no I, L, O, U
 const INVITE_ITERATIONS = 10000;
+// Adding a device over USB (Web Serial) is for computers only: phones and
+// tablets (touch as the main pointer) get the invite route instead.
+const USB_OK = 'serial' in navigator && !matchMedia('(pointer: coarse)').matches;
+document.body.classList.toggle('no-usb', !USB_OK);
 
 const state = {
   cfg: null,
@@ -447,13 +451,16 @@ function renderGroup(g) {
     const label = pending ? 'Invite not used yet'
       : !s ? 'Not connected yet' : s.online ? 'Online' : `Offline${s.at ? ' (seen ' + ago(s.at) + ')' : ''}`;
     const board = s?.board || d.board;
+    // data-label: the column name, shown beside the value when the table
+    // turns into one card per device on a phone (see style.css)
     return h('tr', {},
-      h('td', {}, h('strong', {}, d.name)),
-      h('td', {}, board ? boardName(board) : '-'),
-      h('td', {}, s?.fw || '-', s?.update && h('div', { class: 'fw-note' }, s.update)),
-      h('td', {}, h('span', { class: 'state ' + cls }, h('span', { class: 'dot' }), label)),
-      h('td', { class: 'mono' }, pending ? formatInvite(d.invite.code) : s?.id || d.id),
-      h('td', { class: 'right' },
+      h('td', { class: 'm-name' }, h('strong', {}, d.name)),
+      h('td', { class: 'm-board', 'data-label': 'Board' }, board ? boardName(board) : '-'),
+      h('td', { class: 'm-fw', 'data-label': 'Firmware' }, s?.fw || '-', s?.update && h('div', { class: 'fw-note' }, s.update)),
+      h('td', { class: 'm-state' }, h('span', { class: 'state ' + cls }, h('span', { class: 'dot' }), label)),
+      h('td', { class: 'm-id mono', 'data-label': pending ? 'Invite code' : 'Device id' },
+        pending ? formatInvite(d.invite.code) : s?.id || d.id),
+      h('td', { class: 'm-actions right' },
         pending && h('button', { class: 'ghost small', onclick: () => showGiftCards(g, [d]) }, 'Gift card'),
         h('button', { class: 'ghost small danger', onclick: () => removeDevice(g, d) }, pending ? 'Cancel' : 'Remove')));
   });
@@ -468,8 +475,8 @@ function renderGroup(g) {
           `Firmware ${o.version} offered to ${boardName(board)} devices `,
           h('button', { class: 'ghost small', onclick: () => withdrawOffer(g, board) }, 'Stop offering')))),
       h('div', { class: 'group-actions' },
-        h('button', { class: 'primary small', onclick: () => openWizard(g) }, 'Add device'),
-        h('button', { class: 'small', onclick: () => openInvite(g) }, 'Invite devices'),
+        USB_OK && h('button', { class: 'primary small', onclick: () => openWizard(g) }, 'Add device'),
+        h('button', { class: USB_OK ? 'small' : 'primary small', onclick: () => openInvite(g) }, 'Invite devices'),
         h('button', { class: 'small', onclick: () => sendTestHeart(g), disabled: !members.length }, 'Send test heart'),
         h('button', { class: 'small', onclick: () => openUpdate(g), disabled: !members.length }, 'Update firmware'),
         h('button', { class: 'ghost small danger', onclick: () => deleteGroup(g) }, 'Delete group'))),
@@ -478,7 +485,8 @@ function renderGroup(g) {
           h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Board'), h('th', {}, 'Firmware'), h('th', {}, 'Status'), h('th', {}, 'Device id / invite code'), h('th', {}))),
           h('tbody', {}, rows))
       : h('p', { class: 'no-members' },
-          'No devices yet. Plug one in and choose "Add device", or "Invite devices" for devices you give away.'));
+          USB_OK ? 'No devices yet. Plug one in and choose "Add device", or "Invite devices" for devices you give away.'
+            : 'No devices yet. Choose "Invite devices" to make invite codes, or add devices over USB from a computer.'));
 }
 
 // ---------------------------------------------------------------- actions

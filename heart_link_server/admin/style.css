@@ -53,7 +53,7 @@ code, .mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; f
 .brand { font-weight: 650; font-size: 17px; display: flex; align-items: center; gap: 8px; }
 .logo { color: var(--accent); font-size: 20px; }
 .topbar-right { display: flex; align-items: center; gap: 16px; }
-.conn { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 14px; }
+.conn { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 14px; min-width: 0; }
 .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--off); flex: none; }
 .conn.ok .dot { background: var(--good); }
 .conn.bad .dot { background: var(--danger); }
@@ -62,7 +62,11 @@ code, .mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; f
   display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 20px;
   padding: 20px; max-width: 1280px; margin: 0 auto;
 }
-@media (max-width: 900px) { .layout { grid-template-columns: 1fr; } }
+@media (max-width: 900px) {
+  .layout { grid-template-columns: 1fr; }
+  /* One column: the activity list sits under the groups, not stuck beside them */
+  .log-pane { position: static; max-height: 50vh; }
+}
 
 .pane-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
 .hint { color: var(--muted); margin: 4px 0 16px; max-width: 70ch; }
@@ -151,7 +155,7 @@ summary { cursor: pointer; color: var(--muted); }
 
 /* Gift cards: printed in black on white whatever the theme */
 .gift-dialog { width: min(760px, calc(100vw - 32px)); }
-.gift-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.gift-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 12px; }
 .gift-card {
   background: #fff; color: #1d1b22; border: 1.5px dashed #c9c4d2; border-radius: 12px; padding: 16px;
   break-inside: avoid;
@@ -183,8 +187,84 @@ summary { cursor: pointer; color: var(--muted); }
 .progress li.fail::before { content: "\2715  "; }
 
 .toast {
-  position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: var(--text); color: var(--panel);
+  position: fixed; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); background: var(--text); color: var(--panel);
   padding: 10px 16px; border-radius: 10px; opacity: 0; pointer-events: none; transition: opacity .2s; max-width: 90vw;
 }
 .toast.show { opacity: 1; }
 .toast.error { background: var(--danger); color: #fff; }
+
+/* Shown only where devices can be added over USB (a computer with Edge or
+   Chrome), or only where they can't (phones, tablets, other browsers).
+   app.js puts "no-usb" on <body>. */
+.no-usb-only { display: none; }
+.no-usb .no-usb-only { display: inline; }
+.no-usb .usb-only { display: none; }
+
+/* Touch screens: bigger buttons to tap, and 16px text in boxes so iPhones
+   don't zoom in when one is tapped */
+@media (pointer: coarse) {
+  button { min-height: 40px; }
+  button.small { min-height: 36px; padding: 6px 12px; }
+  input, textarea { font-size: 16px; }
+  summary { padding: 6px 0; }
+}
+
+/* ---------------------------------------------------------------- phones */
+@media (max-width: 640px) {
+  input, textarea { font-size: 16px; }
+
+  .topbar { position: static; flex-wrap: wrap; gap: 6px 12px; padding: 10px 14px; }
+  .topbar-right { flex: 1 1 auto; min-width: 0; justify-content: flex-end; gap: 10px; }
+  .conn { font-size: 13px; }
+  .topbar button { flex: none; white-space: nowrap; }
+  #connText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .layout { padding: 12px; gap: 14px; }
+  h1 { font-size: 20px; }
+  .hint { margin-bottom: 12px; }
+  .group { padding: 14px; border-radius: 10px; }
+  .group-head { flex-direction: column; align-items: stretch; }
+  .group-actions { gap: 6px; }
+  .group-actions button { flex: 1 1 auto; }
+
+  /* Devices: one small card per device instead of a wide table */
+  .members, .members tbody, .members tr, .members td { display: block; }
+  .members thead { display: none; }
+  .members tr {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; align-items: center;
+    padding: 10px 0; border-bottom: 1px solid var(--line);
+  }
+  .members tr:last-child { border-bottom: 0; padding-bottom: 0; }
+  .members td { padding: 0; border: 0; min-width: 0; }
+  .members .m-name { grid-column: 1 / -1; grid-row: 1; overflow-wrap: anywhere; }
+  .members .m-state { grid-column: 1 / -1; grid-row: 2; font-size: 13px; }
+  .members .m-board, .members .m-fw, .members .m-id { grid-column: 1; font-size: 13px; }
+  .members .m-id { overflow-wrap: anywhere; }
+  .members td[data-label]::before {
+    content: attr(data-label) ": "; color: var(--muted); font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  .members .m-actions {
+    grid-column: 2; grid-row: 3 / span 3; align-self: end;
+    display: flex; flex-direction: column; align-items: stretch; gap: 6px;
+  }
+  .members .m-actions:empty { display: none; }
+
+  .log-pane { padding: 14px; max-height: 60vh; }
+
+  /* Dialogs fill the width; their buttons stay in view at the bottom while
+     a long one scrolls */
+  dialog { width: calc(100vw - 16px); max-width: none; max-height: calc(100dvh - 16px); padding: 16px; }
+  .actions {
+    position: sticky; bottom: -16px; margin: 16px -16px -16px; padding: 12px 16px;
+    background: var(--panel); border-top: 1px solid var(--line); flex-wrap: wrap;
+  }
+  .actions button { flex: 1 1 auto; }
+  .wifi-row { grid-template-columns: 1fr 1fr; }
+  .wifi-row button { grid-column: 1 / -1; justify-self: end; }
+  .gift-code { font-size: 22px; }
+}
+
+/* Very narrow phones: drop "Admin" from the title so the bar fits */
+@media (max-width: 380px) {
+  .brand-sub { display: none; }
+}
