@@ -104,7 +104,7 @@ uint8_t touchAddr = 0;
 // Types for the LINK section further down. They're up here because the
 // Arduino IDE declares every function near the top of the sketch, and those
 // declarations need these types to exist already.
-#define FW_VERSION_TEXT "2.6.0"   // raise this for every update you push from the admin panel
+#define FW_VERSION_TEXT "2.6.1"   // raise this for every update you push from the admin panel
 const char *FW_VERSION = FW_VERSION_TEXT;
 // The admin panel reads which board and version a firmware file is for from
 // this marker, and a device only installs a file that carries the marker for
@@ -1894,10 +1894,18 @@ bool peerReachable(const Peer &p, unsigned long now) {
   return peerNearby(p, now) || (mqttConnected && p.online);
 }
 
+// The others in the group: the devices the server has a status for, and any
+// device heard by radio just now. A device only ever heard by radio drops out
+// once it's out of range, so one that came by (or was removed from the group
+// but still has the key) doesn't stay in the count until the next restart.
+bool peerCounted(const Peer &p, unsigned long now) {
+  return p.used && !p.isAdmin && (p.hasStatus || peerNearby(p, now));
+}
+
 LinkSummary linkSummary(unsigned long now) {
   LinkSummary s = {0, 0, 0, nullptr};
   for (auto &p : peers) {
-    if (!p.used || p.isAdmin || (!p.hasStatus && !p.radioMs)) continue;
+    if (!peerCounted(p, now)) continue;
     s.total++;
     if (peerNearby(p, now)) s.nearby++;
     if (peerReachable(p, now)) s.reachable++;
@@ -1905,6 +1913,24 @@ LinkSummary linkSummary(unsigned long now) {
   }
   if (s.total != 1) s.onlyName = nullptr;
   return s;
+}
+
+// Says on Serial who's counted in the top line, whenever that changes, e.g.
+// "Others in the group: Keets (nearby), hl3c84271a2b4c (offline)"
+void logGroup(unsigned long now) {
+  static char last[200] = "";
+  char line[200] = "";
+  size_t len = 0;
+  for (auto &p : peers) {
+    if (!peerCounted(p, now) || len >= sizeof line - 1) continue;
+    char id[15];
+    snprintf(id, sizeof id, "hl%02x%02x%02x%02x%02x%02x", p.mac[0], p.mac[1], p.mac[2], p.mac[3], p.mac[4], p.mac[5]);
+    const char *state = peerNearby(p, now) ? "nearby" : peerReachable(p, now) ? "online" : "offline";
+    len += snprintf(line + len, sizeof line - len, "%s%s (%s)", len ? ", " : "", p.name[0] ? p.name : id, state);
+  }
+  if (strcmp(line, last) == 0) return;
+  strcpy(last, line);
+  Serial.printf("Others in the group: %s\n", line[0] ? line : "none yet");
 }
 
 // What the top line shows: nearby (radio), online (internet), or neither
@@ -2363,6 +2389,7 @@ void onMqttEvent(void *, esp_event_base_t, int32_t id, void *data) {
         // The device id is in the status; older devices only have it in the topic
         const char *id = doc["id"] | ev.user;
         if (!parseDeviceId(id, strlen(id), ev.mac) || memcmp(ev.mac, myMac, 6) == 0) return;
+        if (strcmp(doc["board"] | "", "sticky") == 0) return;   // Stickies share the group for notes, not hearts
         ev.online = doc["online"] | false;
         copyText(ev.name, sizeof ev.name, doc["name"] | "");
       }
@@ -2379,6 +2406,7 @@ bool handleEvent(const Event &e, unsigned long now) {
         if (p.used && strcmp(p.user, e.user) == 0) {
           p.hasStatus = false;
           p.online = false;
+          p.radioMs = 0;   // and stop counting it, unless it's heard again
         }
       }
       return false;
@@ -2569,6 +2597,7 @@ bool linkUpdate(unsigned long now) {
   while (xQueueReceive(inbox, &e, 0)) {
     if (handleEvent(e, now)) gotHeart = true;
   }
+  logGroup(now);
 
   if (sendState == SEND_PENDING && now - lastTryMs >= RETRY_MS) {
     if (sendTries >= MAX_TRIES) {
