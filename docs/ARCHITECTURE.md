@@ -426,7 +426,9 @@ stateDiagram-v2
 ```
 
 With one other device the line names it ("Sam nearby"); with more, it counts ("2 of 3 online"). It's display only:
-hearts always go on both routes.
+hearts always go on both routes. The others counted are the devices with a status on the server (Stickies left out,
+since they don't take hearts), plus any device heard by radio in the last 7 s. A device only ever heard by radio drops
+out once it's out of range. The device prints the list on Serial whenever it changes ("Others in the group: …").
 
 ### 7.6 Wi-Fi management
 
