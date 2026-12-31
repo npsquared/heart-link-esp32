@@ -365,6 +365,8 @@ ahead of use.
 | `heartlink/enroll/<enroll id>` | `{"v":1,"iv":…,"ct":…}`: AES-256-GCM settings (base64) | QoS 1, **retained** | the admin panel, for an invite; cleared once used or cancelled |
 | `heartlink/v2/directory` | `{"v":1,"at":…,"groups":[{"gid":…,"name":…,"devices":[{"id":…,"name":…,"board":…,"invite":…}]}]}`: names only, no keys | QoS 1, **retained** | the admin panel, on connect and after every change; read by Box Home screens |
 | `heartlink/v2/<gid>/<device>/note` | `NoteMsg`: a note, or "got it", between Stickies (see [nudge-notes](https://github.com/npsquared/nudge-notes), `sticky_notes/link.h`) | QoS 1 | a Sticky (board `sticky`) |
+| `heartlink/v2/activity/recent` | `{"v":1,"at":…,"entries":[…]}`: the latest 300 activity entries, newest first (see [Keeping the activity list](../heart_link_server/README.md#keeping-the-activity-list)) | QoS 1, **retained** | an activity recorder (optional), after every new entry; read once by the admin panel when it opens |
+| `heartlink/v2/activity/note` | `{"v":1,"t":…,"text":…,"cls":…}`: something the admin panel did, such as "Created group …" | QoS 1 | the admin panel; read by the activity recorder |
 
 `<device>` is the device's login. Each device subscribes to `heartlink/v2/<gid>/+/msg` and `…/+/status`. Its
 client id and username are its login: its device id, or for an invited device a random `hi…` name; the status's
