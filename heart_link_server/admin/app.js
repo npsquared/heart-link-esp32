@@ -5,6 +5,9 @@
 //     plugin, driven by JSON commands on $CONTROL/dynamic-security/v1
 //   - live device status: heartlink/v2/<group>/<device>/status (retained)
 //   - activity: heartlink/v2/<group>/<device>/msg
+//   - saved activity (optional): heartlink/v2/activity/recent (retained), kept by a
+//     recorder running next to the broker; the panel sends its own actions to it on
+//     heartlink/v2/activity/note. See "Keeping the activity list" in the README.
 //   - invites: heartlink/enroll/<enrollment id> (retained, encrypted with the code)
 //   - firmware updates: heartlink/v2/<group>/admin/update/<board> (the offer) and
 //     .../admin/firmware/<board> (the file), both retained
@@ -23,6 +26,8 @@ const ENROLL_ROLE = 'heartlink-enroll';
 const ENROLL_PREFIX = 'heartlink/enroll/';
 const VIEWER_ROLE = 'heartlink-viewer';
 const DIRECTORY_TOPIC = 'heartlink/v2/directory';
+const ACTIVITY_TOPIC = 'heartlink/v2/activity/recent'; // retained, from a recorder (newest first)
+const NOTE_TOPIC = 'heartlink/v2/activity/note';       // the panel's own actions, for the recorder
 const BOX_PREFS_KEY = 'heartlink.boxAddress';
 const INVITE_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'; // no I, L, O, U
 const INVITE_ITERATIONS = 10000;
@@ -40,6 +45,9 @@ const state = {
   status: new Map(),   // login -> { online, name, board, fw, id, update, at }
   offers: new Map(),   // "<gid>/<board>" -> firmware update offer { version, size, sha256, id, at }
   pending: new Map(),  // dynsec correlation id -> { resolve, reject, timer }
+  history: null,       // the recorder's saved activity, until it is shown
+  historyDone: false,  // shown once per page load
+  loaded: false,       // groups and devices read (needed to show saved hearts)
   wizard: null,
 };
 
@@ -81,12 +89,61 @@ function toast(msg, isError = false) {
   toastTimer = setTimeout(() => (t.className = 'toast'), isError ? 6000 : 3000);
 }
 
-function log(text, cls) {
-  const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
-  const li = h('li', {}, h('time', {}, time), h('span', { class: cls }, text));
+// The activity list, newest first. Saved entries (from the recorder) go below the
+// live ones; a line with the date goes above each earlier day's entries.
+const dayOf = (t) => new Date(t).toDateString();
+
+function dayLabel(day) {
+  const d = new Date(day);
+  const yesterday = new Date(Date.now() - 86400e3).toDateString();
+  if (day === yesterday) return 'Yesterday';
+  const opts = { weekday: 'short', month: 'short', day: 'numeric' };
+  if (d.getFullYear() !== new Date().getFullYear()) opts.year = 'numeric';
+  return d.toLocaleDateString([], opts);
+}
+
+function logItem(text, cls, at) {
+  const time = new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+  const li = h('li', {}, h('time', { datetime: new Date(at).toISOString() }, time), h('span', { class: cls }, text));
+  li.dataset.day = dayOf(at);
+  return li;
+}
+
+function dayItem(day) {
+  const li = h('li', { class: 'day' }, dayLabel(day));
+  li.dataset.day = day;
+  return li;
+}
+
+function log(text, cls, at = Date.now()) {
+  const li = logItem(text, cls, at);
   const list = $('#log');
+  const first = list.firstElementChild;
+  // Past midnight with the page open: label the entries below with their day
+  if (first && !first.classList.contains('day') && first.dataset.day !== li.dataset.day) list.prepend(dayItem(first.dataset.day));
   list.prepend(li);
-  while (list.children.length > 300) list.lastChild.remove();
+  trimLog(list);
+}
+
+// Saved entries, oldest last
+function logEarlier(text, cls, at) {
+  const li = logItem(text, cls, at);
+  const list = $('#log');
+  const last = [...list.children].reverse().find((el) => !el.classList.contains('day'));
+  const lastDay = last ? last.dataset.day : dayOf(Date.now());
+  if (li.dataset.day !== lastDay) list.append(dayItem(li.dataset.day));
+  list.append(li);
+}
+
+function trimLog(list) {
+  while (list.children.length > 300 || list.lastElementChild?.classList.contains('day')) list.lastElementChild.remove();
+}
+
+// For what the panel itself does (live traffic the recorder sees for itself): shown
+// here and sent to the recorder, so it's still in the list after a refresh.
+function note(text, cls) {
+  log(text, cls);
+  if (state.connected) state.client.publish(NOTE_TOPIC, JSON.stringify({ v: 1, t: Date.now(), text, cls: cls || '' }), { qos: 1 });
 }
 
 function ago(t) {
@@ -187,7 +244,7 @@ function connect() {
     setConn('ok', `Connected to ${cfg.host}`);
     $('#newGroupBtn').disabled = false;
     client.subscribe([DYNSEC + '/response', 'heartlink/v2/+/+/status', 'heartlink/v2/+/+/msg',
-      'heartlink/v2/+/admin/update/+'], { qos: 1 });
+      'heartlink/v2/+/admin/update/+', ...(state.historyDone ? [] : [ACTIVITY_TOPIC])], { qos: 1 });
     try {
       await bootstrap();
     } catch (e) {
@@ -198,6 +255,8 @@ function connect() {
     } catch (e) {
       toast('Could not read groups: ' + e.message, true);
     }
+    state.loaded = true;
+    showHistory();
   });
   client.on('close', () => {
     if (state.connected) log('Lost the connection to the broker; retrying', 'bad');
@@ -363,8 +422,10 @@ async function refresh() {
 }
 
 // ---------------------------------------------------------------- live traffic
-function onMessage(topic, payload) {
+function onMessage(topic, payload, packet) {
   if (topic === DYNSEC + '/response') return onDynsecResponse(payload.toString());
+  if (topic === ACTIVITY_TOPIC) return packet?.retain && onHistory(payload);
+  if (topic === NOTE_TOPIC) return;
   const parts = topic.split('/'); // heartlink/v2/<gid>/<device>/<status|msg>
   if (parts.length === 6 && parts[3] === 'admin' && parts[4] === 'update') return onOffer(parts[2], parts[5], payload);
   if (parts.length !== 5) return;
@@ -400,7 +461,7 @@ async function claimInvite(d) {
     }]);
     d.invite = null;
     d.board = s.board || '';
-    log(`${d.name} joined with its invite code`);
+    note(`${d.name} joined with its invite code`);
     render();
     publishDirectory().catch(() => {});
   } catch (e) {
@@ -411,19 +472,70 @@ async function claimInvite(d) {
 }
 
 async function onHeartMsg(gid, dev, payload) {
-  const bytes = new Uint8Array(payload);
+  const line = await describeHeartMsg(gid, dev, new Uint8Array(payload));
+  if (line) log(...line);
+}
+
+// [text, class] for the activity list, or null for messages it leaves out
+async function describeHeartMsg(gid, dev, bytes) {
   const m = HL.decode(bytes);
-  if (!m) return log(`Unreadable message from ${dev}`, 'bad');
-  if (m.from === HL.ADMIN_MAC) return; // our own test heart, already logged
+  if (!m) return [`Unreadable message from ${dev}`, 'bad'];
+  if (m.from === HL.ADMIN_MAC) return null; // our own test heart, already logged
   const group = state.groups.get(gid);
   const valid = group?.key ? await HL.verify(bytes, group.key) : false;
   const from = m.name || deviceLabel(dev);
   const where = group ? ` (${group.name})` : '';
-  if (m.kind === HL.KIND.HEART) {
-    log(`♥ ${from} sent heart #${m.seq}${where}${valid ? '' : ' - bad signature!'}`, valid ? '' : 'bad');
-  } else if (m.kind === HL.KIND.GOT_IT) {
+  const bad = valid ? '' : ' - bad signature!';
+  if (m.kind === HL.KIND.HEART) return [`♥ ${from} sent heart #${m.seq}${where}${bad}`, valid ? '' : 'bad'];
+  if (m.kind === HL.KIND.GOT_IT) {
     const to = m.to === HL.ADMIN_MAC ? 'your test heart' : `heart #${m.seq} from ${deviceLabel('hl' + m.to.replace(/:/g, ''))}`;
-    log(`✓ ${from} got ${to}${valid ? '' : ' - bad signature!'}`, valid ? '' : 'bad');
+    return [`✓ ${from} got ${to}${bad}`, valid ? '' : 'bad'];
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------- saved activity
+// A recorder next to the broker keeps what happened while no panel was open, and
+// publishes the latest entries, retained, newest first:
+//   { v: 1, entries: [ { t: <ms>, k: 'm', gid, dev, p: <message, base64> }   a heart or "got it"
+//                      { t, k: 's', gid, dev, name, on: true|false }         online / offline
+//                      { t, k: 'n', text, cls } ] }                          the panel's own note
+// A note goes to the recorder as { v: 1, t, text, cls } on heartlink/v2/activity/note.
+// The panel shows them once, under what it has seen live since it opened: what
+// arrives later, it sees live too. So only the retained copy, which comes as soon
+// as the panel subscribes, counts: a later one would repeat what's already shown.
+function onHistory(payload) {
+  if (state.historyDone || !payload.length) return;
+  const data = parseJson(payload.toString(), null);
+  if (!Array.isArray(data?.entries)) return;
+  state.history = data.entries;
+  showHistory();
+}
+
+async function showHistory() {
+  if (state.historyDone || !state.loaded) return;
+  // Groups are read by now, and the retained copy (if there is a recorder) came before them
+  state.historyDone = true;
+  state.client.unsubscribe(ACTIVITY_TOPIC);
+  if (!state.history) return;
+  const entries = state.history;
+  state.history = null;
+  const lines = [];
+  for (const e of entries) {
+    const t = Number(e.t);
+    if (!t) continue;
+    let line = null;
+    if (e.k === 'n' && e.text) line = [String(e.text), e.cls === 'bad' ? 'bad' : ''];
+    else if (e.k === 's') line = [`${e.name || deviceLabel(e.dev)} is ${e.on ? 'online' : 'offline'}`, ''];
+    else if (e.k === 'm' && e.p) {
+      try { line = await describeHeartMsg(e.gid, e.dev, Uint8Array.from(atob(e.p), (c) => c.charCodeAt(0))); } catch { line = null; }
+    }
+    if (line) lines.push([...line, t]);
+  }
+  const list = $('#log');
+  for (const [text, cls, t] of lines) {
+    if (list.children.length >= 300) break;
+    logEarlier(text, cls, t);
   }
 }
 
@@ -518,7 +630,7 @@ async function createGroup(name) {
       roles: [{ rolename: ROLE_PREFIX + gid, priority: 0 }],
     },
   ]);
-  log(`Created group "${name}"`);
+  note(`Created group "${name}"`);
   await refresh();
 }
 
@@ -545,7 +657,7 @@ async function removeDevice(g, d) {
     await dynsec([{ command: 'deleteClient', username: d.id }]);
     await clearInvite(d);
     await clearStatus(g.gid, d.id);
-    log(`Removed ${d.name} from "${g.name}"`);
+    note(`Removed ${d.name} from "${g.name}"`);
     await refresh();
   } catch (e) { toast('Could not remove: ' + e.message, true); }
 }
@@ -563,7 +675,7 @@ async function deleteGroup(g) {
       await clearStatus(g.gid, id);
     }
     for (const [board] of offersFor(g.gid)) await clearOffer(g.gid, board);
-    log(`Deleted group "${g.name}"`);
+    note(`Deleted group "${g.name}"`);
     await refresh();
   } catch (e) { toast('Could not delete: ' + e.message, true); }
 }
@@ -577,7 +689,7 @@ async function sendTestHeart(g) {
     seq: Math.floor(Math.random() * 65536), name: 'Admin',
   }, g.key);
   state.client.publish(`heartlink/v2/${g.gid}/admin/msg`, msg, { qos: 1 });
-  log(`♥ You sent a test heart to "${g.name}"`);
+  note(`♥ You sent a test heart to "${g.name}"`);
   toast('Test heart sent');
 }
 
@@ -697,7 +809,7 @@ async function pushUpdate() {
     const offer = { v: 1, id: randomHex(8), version: fw.version, board: fw.board, size: fw.size, sha256: fw.sha256,
       at: new Date().toISOString() };
     await publishRetained(t.offer, JSON.stringify(offer));
-    log(`Offered firmware ${fw.version} to the ${boardName(fw.board)} devices in "${g.name}"`);
+    note(`Offered firmware ${fw.version} to the ${boardName(fw.board)} devices in "${g.name}"`);
     toast('Update sent. Devices show their progress in the Firmware column.');
     $('#updateDialog').close();
   } catch (e) {
@@ -719,7 +831,7 @@ async function withdrawOffer(g, board) {
     'This also frees the space the file takes on the server.', 'Stop offering')) return;
   try {
     await clearOffer(g.gid, board);
-    log(`Stopped offering firmware ${o?.version || ''} in "${g.name}"`);
+    note(`Stopped offering firmware ${o?.version || ''} in "${g.name}"`);
   } catch (e) { toast('Could not stop it: ' + e.message, true); }
 }
 
@@ -940,7 +1052,7 @@ async function wizardSetup() {
     else step.ok(wifi.length || dev.wifiCount
       ? 'Not online yet: check its Wi-Fi. It still works by radio with nearby devices.'
       : 'Done. It has no Wi-Fi yet: it will show its Setup page on its screen.');
-    log(`Added ${name} to "${g.name}"`);
+    note(`Added ${name} to "${g.name}"`);
   } catch (e) {
     step?.fail('Failed: ' + e.message);
   } finally {
@@ -1013,7 +1125,7 @@ async function createInvites() {
       };
       await publishRetained(ENROLL_PREFIX + enroll, await sealInvite(code, config));
       made.push({ id: login, name, invite });
-      log(`Made an invite code for ${name} in "${g.name}"`);
+      note(`Made an invite code for ${name} in "${g.name}"`);
     }
   } catch (e) {
     toast('Could not make the invite: ' + e.message, true);
@@ -1073,7 +1185,7 @@ async function sendToBox() {
     });
     const text = await r.text();
     $('#boxResult').textContent = text;
-    if (r.ok) { log(`Sent the Heart Link settings to the Box Home screen at ${address}`); toast('Sent to the box'); }
+    if (r.ok) { note(`Sent the Heart Link settings to the Box Home screen at ${address}`); toast('Sent to the box'); }
   } catch (e) {
     $('#boxResult').textContent = `Couldn't reach ${address}. Check the box is on this PC's Wi-Fi with its screen on, ` +
       `or use the copy and paste way below.`;

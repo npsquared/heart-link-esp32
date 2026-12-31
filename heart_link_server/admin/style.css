@@ -118,6 +118,8 @@ button:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px 
 .log li { padding: 6px 0; border-bottom: 1px solid var(--line); display: grid; grid-template-columns: 58px 1fr; gap: 8px; }
 .log time { color: var(--muted); font-variant-numeric: tabular-nums; }
 .log .bad { color: var(--danger); }
+.log li.day { display: block; padding: 12px 0 4px; color: var(--muted); font-size: 12px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: .04em; }
 
 dialog {
   border: 1px solid var(--line); border-radius: 14px; padding: 20px; background: var(--panel); color: var(--text);

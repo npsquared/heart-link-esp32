@@ -158,6 +158,34 @@ PC.
 The activity list on the right shows hearts, confirmations and devices coming and going, live. A message signed with
 the wrong key is shown in red: that shouldn't happen.
 
+On its own, the panel only lists what happens while it is open, so the list starts empty each time you open or
+refresh it. To keep it, run an activity recorder next to the broker: see
+[Keeping the activity list](#keeping-the-activity-list).
+
+### Keeping the activity list
+
+An activity recorder is a small program that stays connected to Mosquitto, saves the activity to a file, and
+publishes the latest 300 entries, retained, on `heartlink/v2/activity/recent`. When the panel opens, it reads them
+once and shows them under what it sees live, with a line for each earlier day, so a refresh (or opening the panel on
+another computer or phone) shows what happened while no panel was open: hearts, "got it"s, devices coming and going,
+and what was done in the panel. The panel sends what it does (groups made, devices added or removed, invites, test
+hearts, updates offered) on `heartlink/v2/activity/note` for the recorder to save. **Clear** clears only the page's
+list.
+
+Without a recorder nothing changes: the list starts empty, as before.
+
+What the recorder stores, one entry per line:
+
+| Entry | What it is |
+|---|---|
+| `{"t":…,"k":"m","gid":…,"dev":…,"p":…}` | a heart or "got it": the 50-byte message as it came, in base64. The panel checks its signature with the group key, so the recorder never needs the keys |
+| `{"t":…,"k":"s","gid":…,"dev":…,"name":…,"on":true}` | a device came online (`false`: went offline). Only changes count, not the status every 30 s |
+| `{"t":…,"k":"n","text":…,"cls":…}` | something done in the panel (`cls` is `bad` for a failure) |
+
+`t` is when it happened, in milliseconds since 1970. The recorder signs in as `admin` (it needs to read every group's
+messages and publish the retained list; the panel gives `admin` the right to publish under `heartlink/v2/`), with a
+kept session (clean session off), so what goes by while it reconnects is handed to it afterwards.
+
 ### On a Box Home screen
 
 The Box Home sketch (in the Esp32Display repo) for the 4" Waveshare touch box has a **Heart Link** tile that
